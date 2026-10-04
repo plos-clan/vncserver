@@ -2,7 +2,7 @@ use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::pipe::{PipeFlags, pipe_with};
 use std::io::Read as _;
 use std::io::Write as _;
-use std::os::fd::{AsFd, FromRawFd, IntoRawFd};
+use std::os::fd::AsFd;
 use tokio::sync::mpsc;
 
 use wayland_client::delegate_noop;
@@ -80,7 +80,7 @@ impl Clipboard {
 
         let sender = self.outgoing.clone();
         std::thread::spawn(move || {
-            let mut file = unsafe { std::fs::File::from_raw_fd(read_fd.into_raw_fd()) };
+            let mut file = std::fs::File::from(read_fd);
             let mut buf = Vec::new();
             if file.read_to_end(&mut buf).is_err() {
                 return;

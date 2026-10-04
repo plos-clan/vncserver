@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use crate::capture::{Capture, CaptureHandle, KeyboardEvent, PointerEvent};
 use argh::FromArgs;
-use rustvncserver::VncServer;
-use rustvncserver::server::ServerEvent;
+use vncserver::server::{ServerEvent, VncServer};
 
 #[derive(FromArgs)]
 #[argh(description = "Wayland VNC server")]
@@ -36,34 +35,27 @@ async fn main() {
         initial_size,
     } = Capture::start();
 
-    let initial_size = initial_size.await.expect("initial size");
-    let (server, mut events) = VncServer::new(
-        initial_size.0 as u16,
-        initial_size.1 as u16,
-        config.name,
-        config.password,
-    );
+    let (width, height) = initial_size.await.expect("initial size");
+    let width = u16::try_from(width).expect("RFB framebuffer width");
+    let height = u16::try_from(height).expect("RFB framebuffer height");
+    let (server, mut events) = VncServer::new(width, height, config.name, config.password);
     let framebuffer = server.framebuffer().clone();
     let server = Arc::new(server);
 
     let updater = tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
-            if framebuffer.width() != frame.width as u16
-                || framebuffer.height() != frame.height as u16
-            {
-                framebuffer
-                    .resize(frame.width as u16, frame.height as u16)
-                    .await
-                    .expect("resize framebuffer");
+            let width = u16::try_from(frame.width).expect("RFB frame width");
+            let height = u16::try_from(frame.height).expect("RFB frame height");
+            if (framebuffer.width(), framebuffer.height()) != (width, height) {
+                framebuffer.resize(width, height).await.expect("resize");
             }
+            let damage = frame.damage;
+            let x = u16::try_from(damage.x).expect("damage x");
+            let y = u16::try_from(damage.y).expect("damage y");
+            let width = u16::try_from(damage.width).expect("damage width");
+            let height = u16::try_from(damage.height).expect("damage height");
             framebuffer
-                .update_cropped(
-                    &frame.data,
-                    frame.damage.x as u16,
-                    frame.damage.y as u16,
-                    frame.damage.width as u16,
-                    frame.damage.height as u16,
-                )
+                .update_cropped(&frame.data, x, y, width, height)
                 .await
                 .expect("update framebuffer");
         }
@@ -73,7 +65,7 @@ async fn main() {
         let server = server.clone();
         tokio::spawn(async move {
             while let Some(text) = clipboard_updates.recv().await {
-                let _ = server.send_cut_text_to_all(text).await;
+                server.send_cut_text_to_all(text);
             }
         })
     };
@@ -95,11 +87,20 @@ async fn main() {
                     };
                     let _ = pointer.send(event);
                 }
-                ServerEvent::KeyPress { key, down, .. } => {
-                    let event = KeyboardEvent {
+                ServerEvent::KeyPress {
+                    client_id,
+                    key,
+                    down,
+                } => {
+                    let event = KeyboardEvent::Key {
+                        client_id,
                         keysym: key,
                         pressed: down,
                     };
+                    let _ = keyboard.send(event);
+                }
+                ServerEvent::ClientDisconnected { client_id } => {
+                    let event = KeyboardEvent::ClientDisconnected { client_id };
                     let _ = keyboard.send(event);
                 }
                 ServerEvent::CutText { text, .. } => {

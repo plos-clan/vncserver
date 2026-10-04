@@ -10,7 +10,6 @@ use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
-use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 
 use crate::capture::backend::Backend;
@@ -54,7 +53,7 @@ pub struct Capture {
     keyboard_rx: EventReceiver<KeyboardEvent>,
     clipboard_rx: EventReceiver<String>,
     pointer: Option<Pointer>,
-    keyboard: Option<Keyboard>,
+    keyboard: Keyboard,
     pub(crate) clipboard: Option<Clipboard>,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -132,10 +131,7 @@ impl Capture {
                 ))
             });
 
-        let keyboard = globals
-            .bind::<ZwpVirtualKeyboardManagerV1, _, _>(&queue_handle, 1..=1, ())
-            .ok()
-            .and_then(|manager| Keyboard::new(&manager, &seat, &queue_handle));
+        let keyboard = Keyboard::new();
 
         let clipboard = globals
             .bind::<ExtDataControlManagerV1, _, _>(&queue_handle, 1..=1, ())
@@ -199,11 +195,7 @@ impl Capture {
                 pointer.handle(event, *width, *height);
             }
         });
-        keyboard_rx.drain(|event| {
-            if let Some(keyboard) = keyboard.as_mut() {
-                keyboard.handle(event);
-            }
-        });
+        keyboard_rx.drain(|event| keyboard.handle(event));
         clipboard_rx.drain(|text| {
             if let Some(clipboard) = clipboard.as_mut() {
                 clipboard.set_selection(text);
@@ -300,7 +292,10 @@ impl Capture {
                     damage.y as usize + row
                 };
                 let src_offset = src_y * stride + damage.x as usize * 4;
-                data.extend_from_slice(&src[src_offset..src_offset + width * 4]);
+                let pixels = &src[src_offset..src_offset + width * 4];
+                for &[blue, green, red, alpha] in pixels.as_chunks::<4>().0 {
+                    data.extend_from_slice(&[red, green, blue, alpha]);
+                }
             }
             self.sender
                 .send(FrameUpdate {
