@@ -1,91 +1,271 @@
-// Copyright 2025 Dustin McAfee
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock, RwLockReadGuard};
 
+use super::areas::{Areas, MAX_DAMAGE, Merge};
+use super::motion::CONTINUITY;
 use crate::rect::Rect;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Interaction {
+    Key,
+    Pointer([u16; 2]),
+    Scroll,
+}
+
+struct Feedback {
+    focus: Interaction,
+    until: Instant,
+    candidates: Areas,
+}
+
+impl Feedback {
+    fn observe(&mut self, changes: &[Rect]) -> bool {
+        let waiting = self.candidates.is_empty();
+        let priority = |rect: &Rect| {
+            let outside = matches!(self.focus, Interaction::Pointer([x,y]) if !rect.contains(x,y));
+            (outside, rect.area())
+        };
+        for &rect in changes {
+            let rank = priority(&rect);
+            let slot = self.candidates.partition_point(|r| priority(r) < rank);
+            if slot == MAX_DAMAGE || self.candidates[slot..].contains(&rect) {
+                continue;
+            }
+            self.candidates.truncate(MAX_DAMAGE - 1);
+            self.candidates.insert(slot, rect);
+        }
+        waiting && !self.candidates.is_empty()
+    }
+
+    fn select(
+        &mut self,
+        viewport: Rect,
+        moving: impl Iterator<Item = Rect> + Clone,
+        bytes: usize,
+    ) -> Areas {
+        let mut selected = Areas::new();
+        let mut room = bytes;
+        let candidates = self
+            .candidates
+            .drain(..)
+            .filter_map(|r| r.intersect(viewport));
+        for rect in candidates {
+            let limit = if selected.is_empty() {
+                bytes.saturating_mul(8)
+            } else {
+                room / 4
+            };
+            if rect.area() > limit || rect == viewport {
+                continue;
+            }
+            let video = moving.clone().any(|region| {
+                let overlap = region.intersect(rect).map_or(0, Rect::area);
+                overlap >= region.area().div_ceil(2)
+            });
+            if video {
+                continue;
+            }
+            selected.add(rect);
+            room = room.saturating_sub(rect.area() * 4);
+            if room == 0 {
+                break;
+            }
+        }
+        selected
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Capture {
+    Fresh,
+    Scroll,
+    Page,
+    Pending,
+}
+
 #[derive(Default)]
-struct PendingRegions {
-    regions: Vec<Rect>,
-    spare: Vec<Rect>,
+struct DamageRegions {
+    published: Option<Instant>,
+    regions: Areas,
+    spare: Areas,
+    feedback: Option<Feedback>,
+}
+
+impl DamageRegions {
+    fn add(&mut self, region: Rect) {
+        self.regions.add(region);
+        if self.regions.len() <= MAX_DAMAGE {
+            return;
+        }
+        let last = self.regions.pop().unwrap();
+        let nearest = self
+            .regions
+            .iter_mut()
+            .min_by_key(|old| old.union(last).area() - old.area());
+        let old = nearest.unwrap();
+        *old = old.union(last);
+    }
+
+    fn drain(&mut self, request: Rect, mut take: impl FnMut(Rect)) {
+        self.spare.clear();
+        for region in self.regions.drain(..) {
+            if let Some(overlap) = region.intersect(request) {
+                take(overlap);
+                self.spare.extend(region.without(overlap));
+            } else {
+                self.spare.push(region);
+            }
+        }
+        std::mem::swap(&mut self.regions, &mut self.spare);
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct DamageQueue {
-    pending: Mutex<PendingRegions>,
+    pending: Mutex<DamageRegions>,
     pub notify: Notify,
+    pub wake: Notify,
 }
 
 impl DamageQueue {
-    pub fn add(&self, mut region: Rect) {
-        if region.area() == 0 {
+    pub(super) fn interact(&self, focus: Interaction, horizon: Duration) {
+        let now = Instant::now();
+        let mut pending = self.pending.lock().unwrap();
+        let until = now + horizon;
+        if let Some(previous) = &mut pending.feedback
+            && previous.focus == focus
+            && previous.until >= now
+        {
+            previous.until = until;
             return;
         }
-        let mut pending = self.pending.lock().expect("damage regions");
-        let regions = &mut pending.regions;
-        let mut index = 0;
-        while index < regions.len() {
-            let existing = regions[index];
-            let union = region.union(existing);
-            if union.area() <= region.area() + existing.area() {
-                region = union;
-                regions.swap_remove(index);
-                index = 0;
-            } else {
-                index += 1;
+        pending.feedback = Some(Feedback {
+            focus,
+            until,
+            candidates: Areas::new(),
+        });
+    }
+
+    pub fn cancel_feedback(&self) {
+        self.pending.lock().unwrap().feedback = None;
+    }
+
+    pub fn feedback(
+        &self,
+        viewport: Rect,
+        moving: impl Iterator<Item = Rect> + Clone,
+        bytes: usize,
+    ) -> Areas {
+        let mut pending = self.pending.lock().unwrap();
+        let Some(feedback) = &mut pending.feedback else {
+            return Areas::new();
+        };
+        let selected = feedback.select(viewport, moving, bytes);
+        if !selected.is_empty() {
+            pending.feedback = None;
+            for &region in &selected {
+                pending.regions.subtract(region);
             }
         }
-        if regions.len() < 16 {
-            regions.push(region);
-        } else {
-            let closest = regions
-                .iter_mut()
-                .min_by_key(|existing| existing.union(region).area() - existing.area())
-                .expect("pending regions");
-            *closest = closest.union(region);
+        selected
+    }
+
+    fn publish(&self, changes: &[Rect], now: Instant) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.published = Some(now);
+        for &region in changes {
+            pending.add(region);
+        }
+        let wake = match &mut pending.feedback {
+            Some(feedback) if now <= feedback.until => {
+                feedback.focus != Interaction::Scroll && feedback.observe(changes)
+            }
+            Some(_) => {
+                pending.feedback = None;
+                false
+            }
+            None => false,
+        };
+        drop(pending);
+        if wake {
+            self.wake.notify_one();
+        }
+        self.notify.notify_one();
+    }
+
+    pub fn add(&self, region: Rect) {
+        self.pending.lock().unwrap().add(region);
+        self.notify.notify_one();
+    }
+
+    pub fn defer(&self, regions: impl ExactSizeIterator<Item = Rect>) {
+        if regions.len() == 0 {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap();
+        for region in regions {
+            pending.add(region);
         }
         drop(pending);
         self.notify.notify_one();
     }
 
-    pub fn take(&self, request: Rect, output: &mut Vec<Rect>) {
-        output.clear();
-        let mut pending = self.pending.lock().expect("damage regions");
-        let PendingRegions { regions, spare } = &mut *pending;
-        spare.clear();
-        for region in regions.drain(..) {
-            if let Some(overlap) = region.intersect(request) {
-                output.push(overlap);
-            }
-            region.subtract(request, spare);
-        }
-        std::mem::swap(regions, spare);
+    pub(super) fn supersedes(&self, region: Rect) -> bool {
+        let pending = self.pending.lock().unwrap();
+        let recent = pending
+            .published
+            .is_some_and(|at| at.elapsed() <= CONTINUITY);
+        recent && pending.regions.covers_motion(region)
     }
 
-    pub fn reset(&self, bounds: Rect) {
-        self.pending.lock().expect("damage regions").regions.clear();
-        self.add(bounds);
+    pub(super) fn snapshot(&self, viewport: Rect, regions: &mut Vec<Rect>) -> Capture {
+        let mut pending = self.pending.lock().unwrap();
+        let scroll = pending.feedback.as_mut().is_some_and(|feedback| {
+            feedback.candidates.clear();
+            feedback.focus == Interaction::Scroll && Instant::now() <= feedback.until
+        });
+        regions.clear();
+        let fresh = pending
+            .published
+            .take()
+            .is_some_and(|at| at.elapsed() <= CONTINUITY);
+        pending.drain(viewport, |rect| regions.push(rect));
+        drop(pending);
+        if regions.len() > 1 {
+            let bounds = regions.iter().copied().reduce(Rect::union).unwrap();
+            let area: usize = regions.iter().map(|r| r.area()).sum();
+            if area >= bounds.area().div_ceil(2) || regions.len() > MAX_DAMAGE {
+                regions.clear();
+                regions.push(bounds);
+            }
+        }
+        match (fresh, scroll) {
+            (false, _) => Capture::Pending,
+            (true, true) => Capture::Scroll,
+            (true, false) => Capture::Fresh,
+        }
+    }
+
+    fn reset(&self, bounds: Rect) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.feedback = None;
+        pending.published = None;
+        pending.regions.clear();
+        pending.regions.push(bounds);
+        self.notify.notify_one();
     }
 }
 
+pub(super) struct Frame {
+    pixels: Vec<u8>,
+    pub bounds: Rect,
+    changes: Vec<Rect>,
+}
+
 struct Shared {
-    size: AtomicU32,
-    pixels: RwLock<Vec<u8>>,
+    surface: RwLock<Frame>,
     receivers: Mutex<Vec<Weak<DamageQueue>>>,
 }
 
@@ -94,22 +274,115 @@ pub struct Framebuffer {
     shared: Arc<Shared>,
 }
 
-pub(crate) struct Frame<'a> {
-    pixels: RwLockReadGuard<'a, Vec<u8>>,
-    pub bounds: Rect,
+pub struct BgraImage<'a> {
+    pub data: &'a [u8],
+    pub width: u16,
+    pub height: u16,
+    pub stride: usize,
+    pub inverted: bool,
 }
 
-impl Frame<'_> {
-    pub fn copy_rect(&self, rect: Rect, output: &mut Vec<u8>) {
-        assert_eq!(rect.intersect(self.bounds), Some(rect));
+impl BgraImage<'_> {
+    fn validate(&self) -> io::Result<()> {
+        let row_bytes = usize::from(self.width) * 4;
+        let last = usize::from(self.height).saturating_sub(1);
+        let size = last.checked_mul(self.stride);
+        let size = size.and_then(|size| size.checked_add(row_bytes));
+        let valid_size = size.is_some_and(|size| size <= self.data.len());
+        let valid_stride = self.stride >= row_bytes;
+        if self.width == 0 || self.height == 0 || !valid_size || !valid_stride {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "BGRA layout"));
+        }
+        Ok(())
+    }
+
+    fn changed(source: &[[u8; 4]], target: &[[u8; 4]]) -> Option<std::ops::Range<usize>> {
+        let (blocks, _) = source.as_chunks::<8>();
+        let (reference, _) = target.as_chunks::<8>();
+        let same = blocks.iter().zip(reference).take_while(|(bgra, rgba)| {
+            let converted = bgra.map(|[b, g, r, _]| [r, g, b, 255]);
+            converted == **rgba
+        });
+        let offset = same.count() * 8;
+        let mut pixels = source[offset..].iter().zip(&target[offset..]);
+        let differs = |(src, dst): (&[u8; 4], &[u8; 4])| [src[2], src[1], src[0], 255] != *dst;
+        let first = offset + pixels.position(differs)?;
+        let length = pixels.rposition(differs).map_or(1, |offset| offset + 2);
+        Some(first..first + length)
+    }
+}
+
+impl Frame {
+    fn copy_region(&mut self, image: &BgraImage<'_>, region: Rect, trim: bool) {
+        let row_bytes = usize::from(region.width) * 4;
+        let x = usize::from(region.x) * 4;
+        let mut changed: Option<Rect> = None;
+        for y in region.y..region.y + region.height {
+            let source_y = if image.inverted {
+                image.height - 1 - y
+            } else {
+                y
+            };
+            let source = usize::from(source_y) * image.stride + x;
+            let target = usize::from(y) * usize::from(image.width) * 4 + x;
+            let source = &image.data[source..source + row_bytes];
+            let target = &mut self.pixels[target..target + row_bytes];
+            let source = source.as_chunks::<4>().0;
+            let target = target.as_chunks_mut::<4>().0;
+            let span = if trim {
+                BgraImage::changed(source, target)
+            } else {
+                Some(0..source.len())
+            };
+            let Some(span) = span else {
+                if self.changes.len() < MAX_DAMAGE {
+                    self.changes.extend(changed.take());
+                }
+                continue;
+            };
+            if trim {
+                let left = region.x + span.start as u16;
+                let line = Rect::new(left, y, span.len() as u16, 1);
+                changed = Some(changed.map_or(line, |rect| rect.union(line)));
+            }
+            for (src, dst) in source[span.clone()].iter().zip(&mut target[span]) {
+                *dst = [src[2], src[1], src[0], 255];
+            }
+        }
+        if trim {
+            self.changes.extend(changed);
+        } else {
+            self.changes.push(region);
+        }
+    }
+
+    fn update(&mut self, image: BgraImage<'_>, damage: &[Rect], interactive: bool) {
+        self.changes.clear();
+        let bounds = self.bounds;
+        for rect in damage.iter().filter_map(|r| r.intersect(bounds)) {
+            let trim = interactive || rect.area() < bounds.area() / 2;
+            self.copy_region(&image, rect, trim);
+        }
+    }
+
+    pub fn copy_regions(&self, regions: &[Rect], output: &mut Vec<u8>) {
         output.clear();
-        output.reserve(rect.area() * 4);
-        let stride = usize::from(self.bounds.width) * 4;
-        let row_bytes = usize::from(rect.width) * 4;
-        let start = usize::from(rect.y) * stride + usize::from(rect.x) * 4;
-        for row in 0..usize::from(rect.height) {
-            let offset = start + row * stride;
-            output.extend_from_slice(&self.pixels[offset..offset + row_bytes]);
+        let size: usize = regions.iter().map(|rect| rect.area() * 4).sum();
+        output.reserve(size);
+        let bounds = self.bounds;
+        let stride = usize::from(bounds.width) * 4;
+        for &rect in regions {
+            debug_assert_eq!(rect.intersect(bounds), Some(rect));
+            let width = usize::from(rect.width) * 4;
+            let start = usize::from(rect.y) * stride + usize::from(rect.x) * 4;
+            let source = &self.pixels[start..];
+            if width == stride {
+                output.extend_from_slice(&source[..rect.area() * 4]);
+                continue;
+            }
+            for row in source.chunks(stride).take(usize::from(rect.height)) {
+                output.extend_from_slice(&row[..width]);
+            }
         }
     }
 }
@@ -117,9 +390,14 @@ impl Frame<'_> {
 impl Framebuffer {
     pub fn new(width: u16, height: u16) -> Self {
         assert!(width > 0 && height > 0);
+        let bounds = Rect::new(0, 0, width, height);
+        let surface = Frame {
+            pixels: vec![0; bounds.area() * 4],
+            bounds,
+            changes: Vec::new(),
+        };
         let shared = Shared {
-            size: AtomicU32::new(u32::from(width) << 16 | u32::from(height)),
-            pixels: RwLock::new(vec![0; usize::from(width) * usize::from(height) * 4]),
+            surface: RwLock::new(surface),
             receivers: Mutex::new(Vec::new()),
         };
         Self {
@@ -127,221 +405,67 @@ impl Framebuffer {
         }
     }
 
-    pub fn width(&self) -> u16 {
-        (self.shared.size.load(Ordering::Acquire) >> 16) as u16
+    pub(super) fn blocking_read(&self) -> RwLockReadGuard<'_, Frame> {
+        self.shared.surface.blocking_read()
     }
 
-    pub fn height(&self) -> u16 {
-        self.shared.size.load(Ordering::Acquire) as u16
+    pub fn publish_bgra(&self, image: BgraImage<'_>, damage: &[Rect]) -> io::Result<()> {
+        image.validate()?;
+        let bounds = Rect::new(0, 0, image.width, image.height);
+        let mut surface = self.shared.surface.blocking_write();
+        if bounds != surface.bounds {
+            surface.pixels.resize(bounds.area() * 4, 0);
+            surface.changes.clear();
+            surface.copy_region(&image, bounds, false);
+            surface.bounds = bounds;
+            self.publish(bounds, None);
+            return Ok(());
+        }
+        let now = Instant::now();
+        let interactive = self.waiting_for_feedback(now);
+        surface.update(image, damage, interactive);
+        if !surface.changes.is_empty() {
+            self.publish(bounds, Some(&surface.changes));
+        }
+        Ok(())
     }
 
-    pub(crate) async fn read(&self) -> Frame<'_> {
-        let pixels = self.shared.pixels.read().await;
-        let bounds = Rect::new(0, 0, self.width(), self.height());
-        Frame { pixels, bounds }
+    fn waiting_for_feedback(&self, now: Instant) -> bool {
+        let receivers = self.shared.receivers.lock().unwrap();
+        receivers.iter().filter_map(Weak::upgrade).any(|queue| {
+            let pending = queue.pending.lock().unwrap();
+            let Some(feedback) = &pending.feedback else {
+                return false;
+            };
+            let immediate = feedback.focus != Interaction::Scroll;
+            immediate && now <= feedback.until && feedback.candidates.is_empty()
+        })
     }
 
-    pub(crate) fn subscribe(&self) -> Arc<DamageQueue> {
+    pub(super) async fn subscribe(&self) -> (Rect, Arc<DamageQueue>) {
+        let surface = self.shared.surface.read().await;
+        let bounds = surface.bounds;
         let queue = Arc::new(DamageQueue::default());
+        queue.add(bounds);
         let mut receivers = self.shared.receivers.lock().expect("receivers");
         receivers.retain(|receiver| receiver.strong_count() != 0);
         receivers.push(Arc::downgrade(&queue));
-        queue
+        (bounds, queue)
     }
 
-    fn publish(&self, region: Rect, resized: bool) {
+    fn publish(&self, bounds: Rect, changes: Option<&[Rect]>) {
+        let now = Instant::now();
         let mut receivers = self.shared.receivers.lock().expect("receivers");
         receivers.retain(|receiver| {
             let Some(queue) = receiver.upgrade() else {
                 return false;
             };
-            if resized {
-                queue.reset(region);
+            if let Some(changes) = changes {
+                queue.publish(changes, now);
             } else {
-                queue.add(region);
+                queue.reset(bounds);
             }
             true
         });
-    }
-
-    pub async fn update_cropped(
-        &self,
-        data: &[u8],
-        x: u16,
-        y: u16,
-        width: u16,
-        height: u16,
-    ) -> io::Result<()> {
-        let region = Rect::new(x, y, width, height);
-        if data.len() != region.area() * 4 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "crop size"));
-        }
-        let mut pixels = self.shared.pixels.write().await;
-        let bounds = Rect::new(0, 0, self.width(), self.height());
-        if region.right() > bounds.right() || region.bottom() > bounds.bottom() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "crop bounds"));
-        }
-        if region.area() == 0 {
-            return Ok(());
-        }
-        let stride = usize::from(bounds.width) * 4;
-        let row_bytes = usize::from(width) * 4;
-        let start = usize::from(y) * stride + usize::from(x) * 4;
-        for (row, source) in data.chunks_exact(row_bytes).enumerate() {
-            let offset = start + row * stride;
-            pixels[offset..offset + row_bytes].copy_from_slice(source);
-        }
-        self.publish(region, false);
-        Ok(())
-    }
-
-    pub async fn resize(&self, width: u16, height: u16) -> io::Result<()> {
-        if width == 0 || height == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty size"));
-        }
-        let mut pixels = self.shared.pixels.write().await;
-        let old_width = usize::from(self.width());
-        let old_height = usize::from(self.height());
-        if (old_width, old_height) == (usize::from(width), usize::from(height)) {
-            return Ok(());
-        }
-        let bounds = Rect::new(0, 0, width, height);
-        let mut resized = vec![0; bounds.area() * 4];
-        let row_bytes = old_width.min(usize::from(width)) * 4;
-        for row in 0..old_height.min(usize::from(height)) {
-            let source = row * old_width * 4;
-            let target = row * usize::from(width) * 4;
-            resized[target..target + row_bytes]
-                .copy_from_slice(&pixels[source..source + row_bytes]);
-        }
-        *pixels = resized;
-        let size = u32::from(width) << 16 | u32::from(height);
-        self.shared.size.store(size, Ordering::Release);
-        self.publish(bounds, true);
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rand::rngs::StdRng;
-    use rand::{RngExt, SeedableRng};
-
-    #[test]
-    fn clipped_requests_keep_unsent_damage() {
-        let queue = DamageQueue::default();
-        let full = Rect::new(0, 0, 10, 10);
-        let center = Rect::new(2, 2, 6, 6);
-        queue.add(full);
-        let mut sent = Vec::new();
-        queue.take(center, &mut sent);
-        assert_eq!(sent, [center]);
-        queue.take(center, &mut sent);
-        assert!(sent.is_empty());
-        queue.take(full, &mut sent);
-        assert_eq!(sent.iter().map(|rect| rect.area()).sum::<usize>(), 64);
-        assert!(sent.iter().all(|rect| rect.intersect(center).is_none()));
-        queue.take(full, &mut sent);
-        assert!(sent.is_empty());
-    }
-
-    #[test]
-    fn merging_is_transitive_and_bounds_pending_rectangles() {
-        let queue = DamageQueue::default();
-        queue.add(Rect::new(0, 0, 2, 1));
-        queue.add(Rect::new(4, 0, 2, 1));
-        queue.add(Rect::new(2, 0, 2, 1));
-        let mut sent = Vec::new();
-        queue.take(Rect::new(0, 0, 6, 1), &mut sent);
-        assert_eq!(sent, [Rect::new(0, 0, 6, 1)]);
-        for x in (0..100).step_by(2) {
-            queue.add(Rect::new(x, 0, 1, 1));
-        }
-        let pending = queue.pending.lock().unwrap();
-        assert!(pending.regions.len() <= 16);
-    }
-
-    #[test]
-    fn randomized_damage_and_partial_requests_never_lose_pixels() {
-        let queue = DamageQueue::default();
-        let mut expected = [false; 32 * 32];
-        let mut sent = Vec::new();
-        let mut rng = StdRng::seed_from_u64(5);
-        for step in 0..1000 {
-            let x = rng.random_range(0..32);
-            let y = rng.random_range(0..32);
-            let width = rng.random_range(1..=32 - x);
-            let height = rng.random_range(1..=32 - y);
-            let region = Rect::new(x, y, width, height);
-            if step % 2 == 0 {
-                queue.add(region);
-                for (index, dirty) in expected.iter_mut().enumerate() {
-                    let pixel = Rect::new((index % 32) as u16, (index / 32) as u16, 1, 1);
-                    *dirty |= region.intersect(pixel).is_some();
-                }
-                continue;
-            }
-            queue.take(region, &mut sent);
-            for (index, dirty) in expected.iter_mut().enumerate() {
-                let pixel = Rect::new((index % 32) as u16, (index / 32) as u16, 1, 1);
-                if *dirty && region.intersect(pixel).is_some() {
-                    assert!(sent.iter().any(|rect| rect.intersect(pixel).is_some()));
-                    *dirty = false;
-                }
-            }
-        }
-        queue.take(Rect::new(0, 0, 32, 32), &mut sent);
-        for (index, dirty) in expected.into_iter().enumerate() {
-            let pixel = Rect::new((index % 32) as u16, (index / 32) as u16, 1, 1);
-            assert!(!dirty || sent.iter().any(|rect| rect.intersect(pixel).is_some()));
-        }
-    }
-
-    #[tokio::test]
-    async fn cropped_updates_validate_bounds_and_exact_lengths() {
-        let framebuffer = Framebuffer::new(2, 2);
-        let queue = framebuffer.subscribe();
-        assert!(
-            framebuffer
-                .update_cropped(&[1; 3], 0, 0, 1, 1)
-                .await
-                .is_err()
-        );
-        assert!(
-            framebuffer
-                .update_cropped(&[1; 4], 2, 0, 1, 1)
-                .await
-                .is_err()
-        );
-        framebuffer
-            .update_cropped(&[1, 2, 3, 4], 1, 1, 1, 1)
-            .await
-            .unwrap();
-        let mut sent = Vec::new();
-        queue.take(Rect::new(0, 0, 2, 2), &mut sent);
-        assert_eq!(sent, [Rect::new(1, 1, 1, 1)]);
-        let mut pixels = Vec::new();
-        let frame = framebuffer.read().await;
-        frame.copy_rect(frame.bounds, &mut pixels);
-        let expected = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4];
-        assert_eq!(pixels, expected);
-    }
-
-    #[tokio::test]
-    async fn resizing_preserves_pixels_and_replaces_old_damage() {
-        let framebuffer = Framebuffer::new(2, 2);
-        let queue = framebuffer.subscribe();
-        framebuffer
-            .update_cropped(&[1; 16], 0, 0, 2, 2)
-            .await
-            .unwrap();
-        framebuffer.resize(1, 3).await.unwrap();
-        let frame = framebuffer.read().await;
-        assert_eq!(frame.bounds, Rect::new(0, 0, 1, 3));
-        assert_eq!(&*frame.pixels, &[1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]);
-        let mut sent = Vec::new();
-        queue.take(frame.bounds, &mut sent);
-        assert_eq!(sent, [frame.bounds]);
     }
 }

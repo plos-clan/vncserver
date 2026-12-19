@@ -1,5 +1,6 @@
+use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_output::WlOutput;
-use wayland_client::protocol::wl_shm::Format;
+use wayland_client::protocol::wl_shm::{Format, WlShm};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
 
 use wayland_protocols::ext::image_capture_source::v1::client::{
@@ -18,73 +19,159 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
-use crate::capture::Capture;
-use crate::capture::buffer::ShmBuffer;
+use super::Capture;
+use super::buffer::{Layout, ShmBuffer};
+use super::session::ActiveOutput;
 
-pub enum Backend {
-    Ext(ExtBackend),
-    Wlr(WlrBackend),
+pub(super) enum Backend {
+    Ext(
+        ExtImageCopyCaptureManagerV1,
+        ExtOutputImageCaptureSourceManagerV1,
+    ),
+    Wlr(ZwlrScreencopyManagerV1),
 }
 
-pub struct ExtBackend {
-    _manager: ExtImageCopyCaptureManagerV1,
-    _source_manager: ExtOutputImageCaptureSourceManagerV1,
-    _source: ExtImageCaptureSourceV1,
-    pub(super) session: ExtImageCopyCaptureSessionV1,
-    pub(super) frame: Option<ExtImageCopyCaptureFrameV1>,
-    pub(super) format: Option<Format>,
-    pub(super) constraints_ready: bool,
+pub(super) enum Session {
+    Ext(ExtSession),
+    Wlr(WlrSession),
 }
 
-pub struct WlrBackend {
-    pub(super) manager: ZwlrScreencopyManagerV1,
-    pub(super) output: WlOutput,
-    pub(super) frame: Option<ZwlrScreencopyFrameV1>,
-    pub(super) y_invert: bool,
+#[derive(Default)]
+struct Constraints {
+    size: [u32; 2],
+    format: Option<Format>,
+}
+
+impl Constraints {
+    fn layout(self) -> Option<Layout> {
+        let stride = self.size[0].checked_mul(4)?;
+        Layout::new(self.size, stride, self.format?)
+    }
+}
+
+pub(super) struct ExtSession {
+    proxy: ExtImageCopyCaptureSessionV1,
+    frame: Option<ExtImageCopyCaptureFrameV1>,
+    pending: Constraints,
+    layout: Option<Layout>,
+    rejected: Option<Layout>,
+}
+
+pub(super) struct WlrSession {
+    manager: ZwlrScreencopyManagerV1,
+    frame: Option<ZwlrScreencopyFrameV1>,
+    offer: Option<Layout>,
+    inverted: bool,
 }
 
 impl Backend {
-    pub fn new(
-        globals: &wayland_client::globals::GlobalList,
-        queue_handle: &QueueHandle<Capture>,
-        output: &WlOutput,
-    ) -> Self {
-        if let (Ok(manager), Ok(source_manager)) = (
-            globals.bind::<ExtImageCopyCaptureManagerV1, _, _>(queue_handle, 1..=1, ()),
-            globals.bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(queue_handle, 1..=1, ()),
-        ) {
-            let source = source_manager.create_source(output, queue_handle, ());
-            let session =
-                manager.create_session(&source, ExtCaptureOptions::PaintCursors, queue_handle, ());
-            Backend::Ext(ExtBackend {
-                _manager: manager,
-                _source_manager: source_manager,
-                _source: source,
-                session,
-                frame: None,
-                format: None,
-                constraints_ready: false,
-            })
-        } else if let Ok(manager) =
-            globals.bind::<ZwlrScreencopyManagerV1, _, _>(queue_handle, 3..=3, ())
+    pub fn bind(globals: &GlobalList, queue: &QueueHandle<Capture>) -> Self {
+        if let Ok(sources) = globals.bind(queue, 1..=1, ())
+            && let Ok(manager) = globals.bind(queue, 1..=1, ())
         {
-            Backend::Wlr(WlrBackend {
-                manager,
-                output: output.clone(),
-                frame: None,
-                y_invert: false,
-            })
-        } else {
-            panic!(
-                "no supported screen capture protocol (need ext-image-copy-capture-v1 or zwlr-screencopy-v3)"
-            );
+            return Self::Ext(manager, sources);
+        }
+        let manager = globals
+            .bind(queue, 3..=3, ())
+            .expect("no supported screen capture protocol");
+        Self::Wlr(manager)
+    }
+
+    pub fn open(&self, output: &WlOutput, queue: &QueueHandle<Capture>) -> Session {
+        let (manager, sources) = match self {
+            Self::Ext(manager, sources) => (manager, sources),
+            Self::Wlr(manager) => return Session::Wlr(WlrSession::new(manager.clone())),
+        };
+        let source = sources.create_source(output, queue, ());
+        let proxy = manager.create_session(&source, ExtCaptureOptions::PaintCursors, queue, ());
+        source.destroy();
+        let session = ExtSession {
+            proxy,
+            frame: None,
+            pending: Constraints::default(),
+            layout: None,
+            rejected: None,
+        };
+        Session::Ext(session)
+    }
+}
+
+impl ExtSession {
+    fn request(
+        &mut self,
+        buffer: &mut Option<ShmBuffer>,
+        shm: &WlShm,
+        queue: &QueueHandle<Capture>,
+    ) {
+        let Some(layout) = self.layout else { return };
+        let buffer = ShmBuffer::prepare(buffer, layout, shm, queue);
+        let frame = self.proxy.create_frame(queue, ());
+        frame.attach_buffer(&buffer.proxy);
+        if buffer.orientation.is_none() {
+            let bounds = layout.bounds;
+            frame.damage_buffer(0, 0, i32::from(bounds.width), i32::from(bounds.height));
+        }
+        frame.capture();
+        self.frame = Some(frame);
+    }
+}
+
+impl Drop for ExtSession {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            frame.destroy();
+        }
+        self.proxy.destroy();
+    }
+}
+
+impl WlrSession {
+    fn new(manager: ZwlrScreencopyManagerV1) -> Self {
+        Self {
+            manager,
+            frame: None,
+            offer: None,
+            inverted: false,
         }
     }
 
-    pub(super) fn y_invert(&self) -> bool {
-        match self {
-            Backend::Ext(_) => false,
-            Backend::Wlr(wlr) => wlr.y_invert,
+    fn copy(
+        &mut self,
+        buffer: &mut Option<ShmBuffer>,
+        shm: &WlShm,
+        queue: &QueueHandle<Capture>,
+    ) -> bool {
+        let (Some(frame), Some(layout)) = (&self.frame, self.offer.take()) else {
+            return false;
+        };
+        let buffer = ShmBuffer::prepare(buffer, layout, shm, queue);
+        if buffer.orientation.is_some() {
+            frame.copy_with_damage(&buffer.proxy);
+        } else {
+            frame.copy(&buffer.proxy);
+        }
+        true
+    }
+}
+
+impl Drop for WlrSession {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            frame.destroy();
+        }
+    }
+}
+
+impl ActiveOutput {
+    pub fn request(&mut self, shm: &WlShm, queue: &QueueHandle<Capture>) {
+        match &mut self.session {
+            Session::Ext(ext) if ext.frame.is_none() => ext.request(&mut self.buffer, shm, queue),
+            Session::Wlr(wlr) if wlr.frame.is_none() => {
+                wlr.offer = None;
+                wlr.inverted = false;
+                wlr.frame = Some(wlr.manager.capture_output(1, &self.output.proxy, queue, ()));
+            }
+            _ => {}
         }
     }
 }
@@ -97,38 +184,39 @@ delegate_noop!(Capture: ignore ZwlrScreencopyManagerV1);
 impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for Capture {
     fn event(
         capture: &mut Self,
-        _: &ExtImageCopyCaptureSessionV1,
+        proxy: &ExtImageCopyCaptureSessionV1,
         event: ext_image_copy_capture_session_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        use ext_image_copy_capture_session_v1::Event;
+        let Some(Session::Ext(ext)) = capture.active.as_mut().map(|active| &mut active.session)
+        else {
+            return;
+        };
+        if *proxy != ext.proxy {
+            return;
+        }
+        if matches!(event, Event::Done) {
+            ext.layout = std::mem::take(&mut ext.pending).layout();
+            if ext.layout.is_none() {
+                capture.retry_output();
+            }
+            return;
+        }
         match event {
-            ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
-                capture.width = width;
-                capture.height = height;
-                capture.buffer = None;
+            Event::BufferSize { width, height } => {
+                ext.pending.size = [width, height];
+                ext.layout = None;
             }
-            ext_image_copy_capture_session_v1::Event::ShmFormat { format } => {
-                if let Backend::Ext(ext) = &mut capture.backend
-                    && ext.format.is_none()
-                {
-                    ext.format = match format {
-                        WEnum::Value(Format::Argb8888) => Some(Format::Argb8888),
-                        WEnum::Value(Format::Xrgb8888) => Some(Format::Xrgb8888),
-                        _ => None,
-                    };
-                }
+            Event::ShmFormat {
+                format: WEnum::Value(format @ (Format::Argb8888 | Format::Xrgb8888)),
+            } => {
+                ext.pending.format.get_or_insert(format);
+                ext.layout = None;
             }
-            ext_image_copy_capture_session_v1::Event::Done => {
-                if let Backend::Ext(ext) = &mut capture.backend {
-                    ext.constraints_ready = true;
-                }
-                capture.capture_next();
-            }
-            ext_image_copy_capture_session_v1::Event::Stopped => {
-                panic!("ext image capture session stopped")
-            }
+            Event::Stopped => capture.retry_output(),
             _ => {}
         }
     }
@@ -143,39 +231,37 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for Capture {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        use ext_image_copy_capture_frame_v1::Event;
+        let Some(active) = &mut capture.active else {
+            return;
+        };
+        let Session::Ext(ext) = &mut active.session else {
+            return;
+        };
+        if ext.frame.as_ref() != Some(frame) {
+            return;
+        }
         match event {
-            ext_image_copy_capture_frame_v1::Event::Damage {
+            Event::Damage {
                 x,
                 y,
                 width,
                 height,
-            } => {
-                capture
-                    .damage
-                    .add(x as u32, y as u32, width as u32, height as u32);
-            }
-            ext_image_copy_capture_frame_v1::Event::Transform { .. }
-            | ext_image_copy_capture_frame_v1::Event::PresentationTime { .. } => {}
-            ext_image_copy_capture_frame_v1::Event::Ready => {
+            } => active.damage([x, y, width, height]),
+            Event::Ready => {
                 frame.destroy();
-                if let Backend::Ext(ext) = &mut capture.backend {
-                    ext.frame = None;
-                }
-                capture.publish();
-                capture.capture_next();
+                ext.frame = None;
+                ext.rejected = None;
+                capture.publish(false);
             }
-            ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+            Event::Failed {
+                reason: WEnum::Value(FailureReason::BufferConstraints),
+            } if ext.rejected != active.buffer.as_ref().map(|b| b.layout) => {
                 frame.destroy();
-                capture.damage.clear();
-                capture.buffer = None;
-                if let Backend::Ext(ext) = &mut capture.backend {
-                    ext.frame = None;
-                    if matches!(reason, WEnum::Value(FailureReason::BufferConstraints)) {
-                        ext.constraints_ready = false;
-                    }
-                }
-                capture.capture_next();
+                ext.frame = None;
+                ext.rejected = active.buffer.take().map(|b| b.layout);
             }
+            Event::Failed { .. } => capture.retry_output(),
             _ => {}
         }
     }
@@ -188,84 +274,50 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for Capture {
         event: zwlr_screencopy_frame_v1::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        queue: &QueueHandle<Self>,
     ) {
+        use zwlr_screencopy_frame_v1::Event;
+        let Some(active) = &mut capture.active else {
+            return;
+        };
+        let Session::Wlr(wlr) = &mut active.session else {
+            return;
+        };
+        if wlr.frame.as_ref() != Some(frame) {
+            return;
+        }
+        if matches!(event, Event::BufferDone) {
+            let submitted = wlr.copy(&mut active.buffer, &capture.shm, queue);
+            if !submitted {
+                capture.retry_output();
+            }
+            return;
+        }
         match event {
-            zwlr_screencopy_frame_v1::Event::Buffer {
-                format,
+            Event::Buffer {
+                format: WEnum::Value(format @ (Format::Argb8888 | Format::Xrgb8888)),
                 width,
                 height,
                 stride,
             } => {
-                let format = match format {
-                    WEnum::Value(Format::Argb8888) => Format::Argb8888,
-                    WEnum::Value(Format::Xrgb8888) => Format::Xrgb8888,
-                    _ => panic!("unsupported wl_shm format"),
-                };
-                capture.width = width;
-                capture.height = height;
-                if !capture
-                    .buffer
-                    .as_ref()
-                    .is_some_and(|buffer| buffer.compatible(width, height, stride, format))
-                {
-                    capture.buffer = Some(ShmBuffer::new(
-                        &capture.shm,
-                        &capture.queue_handle,
-                        width,
-                        height,
-                        stride,
-                        format,
-                    ));
-                }
+                wlr.offer = Layout::new([width, height], stride, format);
             }
-            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
-                if let Backend::Wlr(wlr) = &mut capture.backend {
-                    let flags = match flags {
-                        WEnum::Value(flags) => flags,
-                        _ => WlrFrameFlags::empty(),
-                    };
-                    wlr.y_invert = flags.contains(WlrFrameFlags::YInvert);
-                }
-            }
-            zwlr_screencopy_frame_v1::Event::Damage {
+            Event::Flags {
+                flags: WEnum::Value(flags),
+            } => wlr.inverted = flags.contains(WlrFrameFlags::YInvert),
+            Event::Damage {
                 x,
                 y,
                 width,
                 height,
-            } => {
-                capture.damage.add(x, y, width, height);
-            }
-            zwlr_screencopy_frame_v1::Event::BufferDone => {
-                let buffer = capture
-                    .buffer
-                    .as_ref()
-                    .expect("capture buffer")
-                    .buffer
-                    .clone();
-                if let Backend::Wlr(WlrBackend {
-                    frame: Some(frame), ..
-                }) = &capture.backend
-                {
-                    frame.copy_with_damage(&buffer);
-                }
-            }
-            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
+            } => active.damage([x, y, width, height]),
+            Event::Ready { .. } => {
                 frame.destroy();
-                if let Backend::Wlr(wlr) = &mut capture.backend {
-                    wlr.frame = None;
-                }
-                capture.publish();
-                capture.capture_next();
+                wlr.frame = None;
+                let inverted = wlr.inverted;
+                capture.publish(inverted);
             }
-            zwlr_screencopy_frame_v1::Event::Failed => {
-                frame.destroy();
-                capture.damage.clear();
-                if let Backend::Wlr(wlr) = &mut capture.backend {
-                    wlr.frame = None;
-                }
-                capture.capture_next();
-            }
+            Event::Failed => capture.retry_output(),
             _ => {}
         }
     }

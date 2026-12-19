@@ -1,28 +1,18 @@
-// Copyright 2025 Dustin McAfee
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
+use bytes::{BufMut, Bytes, BytesMut};
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use super::Framebuffer;
+use super::audit::{Audit, AuditOutput};
 use super::auth::VncAuth;
-use super::client::{ClientConfig, VncClient};
+use super::datagram::Hub;
+use crate::rect::Rect;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServerEvent {
@@ -49,27 +39,34 @@ pub enum ServerEvent {
     },
 }
 
-struct ClientHandle {
-    clipboard: watch::Sender<Option<Arc<str>>>,
-    close: oneshot::Sender<()>,
-}
-
-struct Shared {
-    framebuffer: Framebuffer,
-    name: Arc<str>,
-    auth: Option<Arc<VncAuth>>,
-    clients: Mutex<HashMap<usize, ClientHandle>>,
+pub(super) struct Shared {
+    pub framebuffer: Framebuffer,
+    pub name: String,
+    pub auth: Option<VncAuth>,
+    clients: Mutex<HashMap<usize, oneshot::Sender<()>>>,
     next_id: AtomicUsize,
-    events: mpsc::UnboundedSender<ServerEvent>,
+    pub workers: Arc<Semaphore>,
+    pub events: mpsc::UnboundedSender<ServerEvent>,
 }
 
-struct Registration {
-    shared: Arc<Shared>,
-    id: usize,
+pub(super) struct Client {
+    pub shared: Arc<Shared>,
+    pub id: usize,
+    pub audit: Audit,
+    pub hub: Option<Arc<Hub>>,
     connected: bool,
 }
 
-impl Drop for Registration {
+impl Client {
+    pub fn connected(&mut self, shared: u8, bounds: Rect) {
+        self.audit.connected(shared, bounds);
+        self.connected = true;
+        let event = ServerEvent::ClientConnected { client_id: self.id };
+        let _ = self.shared.events.send(event);
+    }
+}
+
+impl Drop for Client {
     fn drop(&mut self) {
         self.shared
             .clients
@@ -85,26 +82,37 @@ impl Drop for Registration {
 
 pub struct VncServer {
     shared: Arc<Shared>,
+    clipboard: broadcast::Sender<Bytes>,
+    audit: AuditOutput,
 }
 
 impl VncServer {
+    pub fn with_audit_writer(mut self, output: impl Write + Send + 'static) -> Self {
+        self.audit = Arc::new(Mutex::new(output));
+        self
+    }
+
     pub fn new(
-        width: u16,
-        height: u16,
+        framebuffer: Framebuffer,
         name: String,
         password: Option<String>,
     ) -> (Self, mpsc::UnboundedReceiver<ServerEvent>) {
         let (events, receiver) = mpsc::unbounded_channel();
+        let concurrency = std::thread::available_parallelism()
+            .map_or(1, |count| count.get().saturating_sub(1).max(1));
         let shared = Shared {
-            framebuffer: Framebuffer::new(width, height),
-            name: name.into(),
-            auth: password.as_deref().map(VncAuth::new).map(Arc::new),
+            framebuffer,
+            name,
+            auth: password.as_deref().map(VncAuth::new),
             clients: Mutex::new(HashMap::new()),
             next_id: AtomicUsize::new(1),
+            workers: Arc::new(Semaphore::new(concurrency)),
             events,
         };
         let server = Self {
             shared: Arc::new(shared),
+            clipboard: broadcast::Sender::new(1),
+            audit: Arc::new(Mutex::new(io::stderr())),
         };
         (server, receiver)
     }
@@ -124,8 +132,8 @@ impl VncServer {
     }
 
     pub fn disconnect_client(&self, id: usize) -> bool {
-        let handle = self.shared.clients.lock().expect("clients").remove(&id);
-        handle.is_some_and(|handle| handle.close.send(()).is_ok())
+        let close = self.shared.clients.lock().expect("clients").remove(&id);
+        close.is_some_and(|signal| signal.send(()).is_ok())
     }
 
     pub fn disconnect_all_clients(&self) {
@@ -133,11 +141,17 @@ impl VncServer {
     }
 
     pub fn send_cut_text_to_all(&self, text: String) {
-        let text: Arc<str> = text.into();
-        let clients = self.shared.clients.lock().expect("clients");
-        for client in clients.values() {
-            client.clipboard.send_replace(Some(text.clone()));
+        if self.clipboard.receiver_count() == 0 || text.len() > super::protocol::CLIPBOARD_BYTES {
+            return;
         }
+        let Ok(length) = u32::try_from(text.len()) else {
+            return;
+        };
+        let mut packet = BytesMut::with_capacity(8 + text.len());
+        packet.extend_from_slice(&[3, 0, 0, 0]);
+        packet.put_u32(length);
+        packet.extend_from_slice(text.as_bytes());
+        let _ = self.clipboard.send(packet.freeze());
     }
 
     pub async fn listen(&self, port: u16) -> io::Result<()> {
@@ -147,66 +161,56 @@ impl VncServer {
 
     pub async fn run(&self, listener: TcpListener) -> io::Result<()> {
         let mut tasks = JoinSet::new();
+        let hub = Hub::bind(listener.local_addr()?).await.ok();
+        if let Some(port) = hub.clone() {
+            tasks.spawn(async move { port.run().await });
+        }
         loop {
+            let idle = tasks.is_empty();
             tokio::select! {
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted?;
-                    self.spawn(stream, &mut tasks);
-                }
-                result = tasks.join_next(), if !tasks.is_empty() => {
-                    match result.expect("client task") {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => log::debug!("client disconnected: {err}"),
-                        Err(err) if err.is_panic() => {
-                            std::panic::resume_unwind(err.into_panic());
-                        }
-                        Err(_) => {}
-                    }
-                }
+                accepted = listener.accept() => self.spawn(accepted?, hub.clone(), &mut tasks),
+                Some(result) = tasks.join_next(), if !idle => result.map_err(io::Error::other)?,
             }
         }
     }
 
-    fn spawn(&self, stream: TcpStream, tasks: &mut JoinSet<io::Result<()>>) {
+    fn spawn(
+        &self,
+        (stream, peer): (TcpStream, SocketAddr),
+        hub: Option<Arc<Hub>>,
+        tasks: &mut JoinSet<()>,
+    ) {
         let id = self
             .shared
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("client ID exhausted");
-        let (clipboard, updates) = watch::channel(None);
+        let clipboard = self.clipboard.subscribe();
         let (close, closed) = oneshot::channel();
-        let handle = ClientHandle { clipboard, close };
         self.shared
             .clients
             .lock()
             .expect("clients")
-            .insert(id, handle);
-        let mut registration = Registration {
+            .insert(id, close);
+        let audit = Audit::new(
+            self.audit.clone(),
+            id,
+            peer,
+            stream.local_addr().ok(),
+            self.shared.auth.is_some(),
+        );
+        let client = Client {
             shared: self.shared.clone(),
             id,
+            hub,
+            audit,
             connected: false,
         };
-        let config = ClientConfig {
-            id,
-            framebuffer: self.shared.framebuffer.clone(),
-            name: self.shared.name.clone(),
-            auth: self.shared.auth.clone(),
-            events: self.shared.events.clone(),
-        };
         tasks.spawn(async move {
-            let session = async {
-                let mut client = VncClient::connect(stream, config, updates).await?;
-                registration.connected = true;
-                let event = ServerEvent::ClientConnected { client_id: id };
-                let _ = registration.shared.events.send(event);
-                client.run().await
-            };
-            let result = tokio::select! {
-                result = session => result,
-                _ = closed => Ok(()),
-            };
-            drop(registration);
-            result
+            tokio::select! {
+                () = client.run(stream, clipboard) => {}
+                _ = closed => {}
+            }
         });
     }
 }

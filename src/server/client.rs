@@ -1,293 +1,384 @@
-// Copyright 2025 Dustin McAfee
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
-use bytes::{BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use snow::HandshakeState;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
-use tokio::time::Instant;
+use tokio::net::tcp::ReadHalf;
+use tokio::sync::{broadcast, mpsc};
 
-use super::auth::VncAuth;
-use super::framebuffer::DamageQueue;
-use super::protocol::{
-    ClientMessage, ENCODING_CONTINUOUS_UPDATES, ENCODING_DESKTOP_SIZE, FrameUpdate,
-    PROTOCOL_VERSION,
-};
-use super::{Framebuffer, ServerEvent};
-use crate::encoding::{EncodedRect, Encoder, Image, PixelFormat};
-use crate::rect::Rect;
+use super::datagram::{BODY, Command, ENCODING, Hub, Packet};
+use super::delivery::{Delivery, Transport};
+use super::framebuffer::Interaction;
+use super::protocol::{ClientMessage, DisplayCommand, PROTOCOL_VERSION, ServerFence};
+use super::render::{Renderer, Rendering};
+use super::updates::Updates;
+use super::vnc::{Client, ServerEvent};
+use crate::encoding::PixelFormat;
 
-pub(crate) struct ClientConfig {
-    pub id: usize,
-    pub framebuffer: Framebuffer,
-    pub name: Arc<str>,
-    pub auth: Option<Arc<VncAuth>>,
-    pub events: mpsc::UnboundedSender<ServerEvent>,
-}
+impl Client {
+    pub async fn run(mut self, mut stream: TcpStream, clipboard: broadcast::Receiver<Bytes>) {
+        let mut buffer = BytesMut::new();
+        let init = self.handshake(&mut stream, &mut buffer).await;
+        let (rendering, renderer) = match init {
+            Ok(session) => session,
+            Err(error) => {
+                self.audit.close(Some(&error), "handshake_error");
+                return;
+            }
+        };
+        let (reader, writer) = stream.split();
+        let (updates, fences) = Updates::new(writer, rendering.clone(), clipboard);
+        let mut input = Input {
+            reader,
+            client: &self,
+            control: &rendering,
+            fences,
+            route: Route::Waiting,
+            reliable: Cursor::default(),
+            applied: Cursor::default(),
+            pointer: None,
+            buffer,
+        };
+        let result = tokio::select! {
+            result = input.run() => result,
+            result = updates.run(renderer) => result,
+        };
+        self.audit.close(result.as_ref().err(), "finished");
+    }
 
-pub(crate) struct VncClient {
-    stream: TcpStream,
-    config: ClientConfig,
-    clipboard: watch::Receiver<Option<Arc<str>>>,
-    damage: Arc<DamageQueue>,
-    encoder: Encoder,
-    input: BytesMut,
-    output: BytesMut,
-    pixels: Vec<u8>,
-    regions: Vec<Rect>,
-    request: Option<Rect>,
-    continuous: Option<Rect>,
-    supports_continuous: bool,
-    supports_resize: bool,
-    bounds: Rect,
-    deadline: Option<Instant>,
-}
+    async fn handshake(
+        &mut self,
+        stream: &mut TcpStream,
+        buffer: &mut BytesMut,
+    ) -> io::Result<(Arc<Rendering>, Box<Renderer>)> {
+        Transport::configure(stream)?;
+        self.negotiate(stream).await?;
+        self.audit.phase = "client_init";
+        let shared = stream.read_u8().await?;
+        self.audit.phase = "server_init";
+        let desktop = &self.shared;
+        let (bounds, damage) = desktop.framebuffer.subscribe().await;
+        let name_len = u32::try_from(desktop.name.len())
+            .map_err(|_| io::Error::other("desktop name too long"))?;
+        buffer.reserve(4096.max(24 + desktop.name.len()));
+        buffer.put_u16(bounds.width);
+        buffer.put_u16(bounds.height);
+        PixelFormat::RGBA32.write_to(buffer);
+        buffer.put_u32(name_len);
+        buffer.extend_from_slice(desktop.name.as_bytes());
+        stream.write_all(buffer).await?;
+        buffer.clear();
 
-impl VncClient {
-    pub async fn connect(
-        mut stream: TcpStream,
-        config: ClientConfig,
-        clipboard: watch::Receiver<Option<Arc<str>>>,
-    ) -> io::Result<Self> {
-        stream.set_nodelay(true)?;
+        let socket = socket2::SockRef::from(&*stream);
+        let segment = (socket.tcp_mss()? as usize).max(1);
+        let delivery = Delivery::new(segment);
+        let rendering = Rendering::new(
+            desktop.framebuffer.clone(),
+            desktop.workers.clone(),
+            damage,
+            delivery,
+        );
+        self.connected(shared, bounds);
+        Ok((rendering, Renderer::new(bounds)))
+    }
+
+    async fn negotiate(&mut self, stream: &mut TcpStream) -> io::Result<()> {
+        self.audit.phase = "version";
         stream.write_all(PROTOCOL_VERSION).await?;
-        let mut version = [0; 12];
+        let mut version = [0; PROTOCOL_VERSION.len()];
         stream.read_exact(&mut version).await?;
+        self.audit.record(
+            "rfb_version",
+            format_args!("value=\"{}\"", version.escape_ascii()),
+        );
         if &version != PROTOCOL_VERSION {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "RFB version"));
         }
-        let security = if config.auth.is_some() { 2 } else { 1 };
+
+        self.audit.phase = "security";
+        let security = if self.shared.auth.is_some() { 2 } else { 1 };
         stream.write_all(&[1, security]).await?;
         let selected = stream.read_u8().await?;
-        let mut authenticated = selected == security;
-        if let Some(auth) = config.auth.as_ref().filter(|_| authenticated) {
-            let challenge = VncAuth::challenge();
-            stream.write_all(&challenge).await?;
-            let mut response = [0; 16];
-            stream.read_exact(&mut response).await?;
-            authenticated = auth.verify(&response, &challenge);
-        }
-        if !authenticated {
-            let reason = b"Authentication failed";
-            stream.write_u32(1).await?;
-            stream.write_u32(reason.len() as u32).await?;
-            stream.write_all(reason).await?;
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "authentication failed",
-            ));
-        }
-        stream.write_u32(0).await?;
-        stream.read_u8().await?;
-        let frame = config.framebuffer.read().await;
-        let bounds = frame.bounds;
-        let mut output = BytesMut::new();
-        output.put_u16(bounds.width);
-        output.put_u16(bounds.height);
-        PixelFormat::rgba32().write_to(&mut output);
-        let name_len = u32::try_from(config.name.len())
-            .map_err(|_| io::Error::other("desktop name too long"))?;
-        output.put_u32(name_len);
-        output.extend_from_slice(config.name.as_bytes());
-        let damage = config.framebuffer.subscribe();
-        damage.add(bounds);
-        drop(frame);
-        stream.write_all(&output).await?;
-        let client = Self {
-            stream,
-            config,
-            clipboard,
-            damage,
-            encoder: Encoder::default(),
-            input: BytesMut::with_capacity(4096),
-            output,
-            pixels: Vec::new(),
-            regions: Vec::new(),
-            request: None,
-            continuous: None,
-            supports_continuous: false,
-            supports_resize: false,
-            bounds,
-            deadline: None,
+        self.audit.record(
+            "security_selection",
+            format_args!("offered={security} selected={selected}"),
+        );
+        let result = match &self.shared.auth {
+            _ if selected != security => Err("security_type_mismatch"),
+            None => Ok("not_required"),
+            Some(auth) => {
+                self.audit.phase = "authentication";
+                let verified = auth.authenticate(stream).await?;
+                verified.then_some("verified").ok_or("invalid_credentials")
+            }
         };
-        Ok(client)
+        self.audit.authentication(result);
+        if result.is_ok() {
+            return stream.write_u32(0).await;
+        }
+        let reason = b"Authentication failed";
+        stream.write_u32(1).await?;
+        stream.write_u32(reason.len() as u32).await?;
+        stream.write_all(reason).await?;
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "authentication failed",
+        ))
     }
+}
 
-    pub async fn run(&mut self) -> io::Result<()> {
+#[derive(Default)]
+struct Cursor {
+    edge: u64,
+    motion: u64,
+    buttons: u8,
+}
+
+enum Route {
+    Waiting,
+    Offered(Box<HandshakeState>),
+    Receiving(mpsc::Receiver<Packet>),
+}
+
+impl Route {
+    async fn receive(&mut self) -> Option<Packet> {
+        match self {
+            Self::Receiving(packets) => packets.recv().await,
+            _ => std::future::pending().await,
+        }
+    }
+}
+
+enum Incoming {
+    Reliable(Option<ClientMessage>),
+    Datagram(Packet),
+}
+
+struct Input<'a> {
+    reader: ReadHalf<'a>,
+    client: &'a Client,
+    control: &'a Rendering,
+    fences: mpsc::Sender<ServerFence>,
+    route: Route,
+    reliable: Cursor,
+    applied: Cursor,
+    pointer: Option<[u16; 2]>,
+    buffer: BytesMut,
+}
+
+impl Input<'_> {
+    async fn run(&mut self) -> io::Result<()> {
         loop {
-            let deadline = self.deadline;
-            tokio::select! {
-                result = self.stream.read_buf(&mut self.input) => {
-                    if result? == 0 {
-                        return Ok(());
-                    }
-                    while let Some(message) = ClientMessage::decode(&mut self.input)? {
-                        self.handle(message).await?;
-                    }
-                }
-                result = self.clipboard.changed() => {
-                    if result.is_err() {
-                        return Ok(());
-                    }
-                    let text = self.clipboard.borrow_and_update().clone();
-                    if let Some(text) = text {
-                        self.send_clipboard(&text).await?;
-                    }
-                }
-                () = self.damage.notify.notified() => self.schedule(),
-                () = async {
-                    match deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    self.deadline = None;
-                    self.send_update().await?;
-                }
-            }
-        }
-    }
-
-    fn schedule(&mut self) {
-        if self.request.is_some() || self.continuous.is_some() {
-            let deadline = Instant::now() + Duration::from_millis(5);
-            self.deadline.get_or_insert(deadline);
-        }
-    }
-
-    async fn handle(&mut self, message: ClientMessage) -> io::Result<()> {
-        let client_id = self.config.id;
-        let event = match message {
-            ClientMessage::SetPixelFormat(format) => {
-                self.encoder.set_format(format)?;
-                None
-            }
-            ClientMessage::SetEncodings(encodings) => {
-                self.encoder.select(&encodings);
-                self.supports_resize = encodings.contains(&ENCODING_DESKTOP_SIZE);
-                let continuous = encodings.contains(&ENCODING_CONTINUOUS_UPDATES);
-                if continuous && !self.supports_continuous {
-                    self.stream.write_all(&[150]).await?;
-                }
-                self.supports_continuous = continuous;
-                if !continuous {
-                    self.continuous = None;
-                }
-                None
-            }
-            ClientMessage::UpdateRequest {
-                incremental,
-                region,
-            } => {
-                let frame = self.config.framebuffer.read().await;
-                self.request = Some(region);
-                if !incremental && let Some(clipped) = region.intersect(frame.bounds) {
-                    self.damage.add(clipped);
-                }
-                drop(frame);
-                self.schedule();
-                None
-            }
-            ClientMessage::ContinuousUpdates { enabled, region } => {
-                if !self.supports_continuous {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "continuous updates not negotiated",
-                    ));
-                }
-                self.continuous = enabled.then_some(region);
-                if !enabled {
-                    self.stream.write_all(&[150]).await?;
-                }
-                self.schedule();
-                None
-            }
-            ClientMessage::Key { down, key } => Some(ServerEvent::KeyPress {
-                client_id,
-                down,
-                key,
-            }),
-            ClientMessage::Pointer { buttons, x, y } => {
-                let event = ServerEvent::PointerMove {
-                    client_id,
-                    x,
-                    y,
-                    button_mask: buttons,
-                };
-                Some(event)
-            }
-            ClientMessage::CutText(text) => Some(ServerEvent::CutText { client_id, text }),
-        };
-        if let Some(event) = event {
-            let _ = self.config.events.send(event);
-        }
-        Ok(())
-    }
-
-    async fn send_clipboard(&mut self, text: &str) -> io::Result<()> {
-        let len = u32::try_from(text.len()).map_err(|_| io::Error::other("clipboard too large"))?;
-        self.output.clear();
-        self.output.extend_from_slice(&[3, 0, 0, 0]);
-        self.output.put_u32(len);
-        self.output.extend_from_slice(text.as_bytes());
-        self.stream.write_all(&self.output).await
-    }
-
-    async fn send_update(&mut self) -> io::Result<()> {
-        let Some(request) = self.continuous.or(self.request) else {
-            return Ok(());
-        };
-        let frame = self.config.framebuffer.read().await;
-        if frame.bounds != self.bounds {
-            if !self.supports_resize {
-                return Err(io::Error::other("desktop resize not negotiated"));
-            }
-            self.bounds = frame.bounds;
-            let encoded = EncodedRect {
-                rect: self.bounds,
-                encoding: ENCODING_DESKTOP_SIZE,
-                data: &[],
+            let read = ClientMessage::read(&mut self.reader, &mut self.buffer);
+            let event = tokio::select! {
+                message = read => Incoming::Reliable(message?),
+                Some(packet) = self.route.receive() => Incoming::Datagram(packet),
             };
-            let mut update = FrameUpdate::new(&mut self.output);
-            update.push(Rect::default(), encoded);
-            update.finish();
-            drop(frame);
-            self.request = None;
-            self.schedule();
-            return self.stream.write_all(&self.output).await;
+            match event {
+                Incoming::Reliable(Some(message)) => self.dispatch(message).await?,
+                Incoming::Reliable(None) => return Ok(()),
+                Incoming::Datagram(packet) => self.datagram(packet),
+            }
         }
-        let Some(request) = request.intersect(frame.bounds) else {
-            return Ok(());
-        };
-        self.damage.take(request, &mut self.regions);
-        if self.regions.is_empty() {
-            return Ok(());
+    }
+
+    async fn dispatch(&mut self, message: ClientMessage) -> io::Result<()> {
+        let mut fence = None;
+        match message {
+            ClientMessage::Datagram(answer) => self.register(&answer)?,
+            ClientMessage::Receipt { sequence, loss } => {
+                let mut media = self.control.media.lock().unwrap();
+                if media.receipt(sequence, loss) {
+                    self.control.credit.notify_one();
+                }
+            }
+            ClientMessage::FenceRequest { reply } => fence = Some(ServerFence::Write(reply)),
+            ClientMessage::FenceResponse(Some(end)) => self.acknowledge(end),
+            ClientMessage::FenceResponse(None) => {}
+            ClientMessage::Display(command) => fence = self.display(command).await?,
+            ClientMessage::Key { down, key } => {
+                self.reliable.edge += 1;
+                self.key(self.reliable.edge, down, key);
+            }
+            ClientMessage::Pointer { buttons, x, y } => self.sample(buttons, [x, y]),
+            ClientMessage::Motion { serial, point } => {
+                self.motion(self.reliable.edge, serial, point)
+            }
+            ClientMessage::CutText(text) => {
+                self.reliable.edge += 1;
+                self.applied.edge = self.reliable.edge;
+                let client_id = self.client.id;
+                let event = ServerEvent::CutText { client_id, text };
+                let _ = self.client.shared.events.send(event);
+            }
         }
-        let mut update = FrameUpdate::new(&mut self.output);
-        for &region in &self.regions {
-            frame.copy_rect(region, &mut self.pixels);
-            let image = Image::new(&self.pixels, region.width, region.height)?;
-            self.encoder
-                .encode(image, |encoded| update.push(region, encoded))?;
+        if let Some(fence) = fence {
+            self.fences.send(fence).await.map_err(io::Error::other)?;
         }
-        update.finish();
-        drop(frame);
-        self.stream.write_all(&self.output).await?;
-        self.request = None;
         Ok(())
+    }
+
+    async fn display(&mut self, command: DisplayCommand) -> io::Result<Option<ServerFence>> {
+        self.client.audit.parameters(&command);
+        if let DisplayCommand::SetEncodings(ids) = &command {
+            self.negotiate(ids).await?;
+        }
+        let socket = self.reader.as_ref();
+        self.control.receive(command, || Transport::sample(socket))
+    }
+
+    async fn negotiate(&mut self, encodings: &[i32]) -> io::Result<()> {
+        if !matches!(self.route, Route::Waiting) || self.client.hub.is_none() {
+            return Ok(());
+        }
+        if !encodings.contains(&ENCODING) {
+            return Ok(());
+        }
+        let (state, request) = Hub::offer()?;
+        self.route = Route::Offered(Box::new(state));
+        let offer = ServerFence::Write(request);
+        self.fences.send(offer).await.map_err(io::Error::other)
+    }
+
+    fn register(&mut self, answer: &[u8]) -> io::Result<()> {
+        let route = std::mem::replace(&mut self.route, Route::Waiting);
+        let (Route::Offered(state), Some(hub)) = (route, &self.client.hub) else {
+            return Err(io::Error::other("unexpected datagram handshake"));
+        };
+        let remote = self.reader.as_ref().peer_addr()?.ip();
+        let (peer, rx) = hub.register(*state, answer, remote)?;
+        self.control.media.lock().unwrap().peer = Some(peer);
+        self.route = Route::Receiving(rx);
+        Ok(())
+    }
+
+    fn acknowledge(&self, end: u64) {
+        let socket = self.reader.as_ref();
+        self.control.acknowledge(end, || Transport::sample(socket));
+    }
+
+    fn datagram(&mut self, packet: Packet) {
+        let mut buf = [0; BODY];
+        let command = self.control.media.lock().unwrap().receive(packet, &mut buf);
+        let Some(command) = command else {
+            return;
+        };
+        if let Command::Status {
+            history,
+            fence,
+            wake,
+        } = command
+        {
+            if fence != 0 {
+                self.acknowledge(fence);
+            }
+            if wake {
+                self.control.credit.notify_one();
+            }
+            if history.is_empty() {
+                return;
+            }
+            self.history(history);
+        }
+        let mut media = self.control.media.lock().unwrap();
+        media.confirm(self.applied.edge, self.applied.motion);
+    }
+
+    fn sample(&mut self, buttons: u8, point: [u16; 2]) {
+        if buttons == self.reliable.buttons {
+            let current = self.reliable.edge == self.applied.edge && self.applied.motion == 0;
+            if current && self.pointer != Some(point) {
+                self.pointer(point);
+            }
+            return;
+        }
+        self.reliable.edge += 1;
+        self.reliable.buttons = buttons;
+        self.buttons(self.reliable.edge, buttons, point);
+    }
+
+    fn history(&mut self, mut bytes: &[u8]) {
+        if bytes.len() < 20 || (bytes.len() - 20) % 8 != 0 {
+            return;
+        }
+        let end = bytes.get_u64();
+        let motion = bytes.get_u64();
+        let point = [bytes.get_u16(), bytes.get_u16()];
+        let count = bytes.len() as u64 / 8;
+        let Some(start) = end.checked_sub(count) else {
+            return;
+        };
+        if start > self.applied.edge {
+            return;
+        }
+        for (offset, event) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            let id = start + offset as u64 + 1;
+            if id <= self.applied.edge {
+                continue;
+            }
+            let mut payload = &event[2..];
+            match event[0] {
+                4 => self.key(id, event[1] != 0, (&event[4..]).get_u32()),
+                5 => self.buttons(id, event[1], [payload.get_u16(), payload.get_u16()]),
+                _ => return,
+            }
+        }
+        self.motion(end, motion, point);
+    }
+
+    fn key(&mut self, id: u64, down: bool, key: u32) {
+        if id <= self.applied.edge {
+            return;
+        }
+        self.applied.edge = id;
+        self.control.interact(Interaction::Key);
+        let event = ServerEvent::KeyPress {
+            client_id: self.client.id,
+            down,
+            key,
+        };
+        let _ = self.client.shared.events.send(event);
+    }
+
+    fn buttons(&mut self, id: u64, buttons: u8, point: [u16; 2]) {
+        if id <= self.applied.edge {
+            return;
+        }
+        self.applied.edge = id;
+        let wheel = (self.applied.buttons | buttons) & 0x78 != 0;
+        self.applied.buttons = buttons;
+        let focus = if wheel {
+            Interaction::Scroll
+        } else {
+            Interaction::Pointer(point)
+        };
+        self.control.interact(focus);
+        self.pointer(point);
+    }
+
+    fn motion(&mut self, edge: u64, id: u64, point: [u16; 2]) {
+        if self.applied.edge != edge || self.applied.motion >= id {
+            return;
+        }
+        self.applied.motion = id;
+        if self.pointer == Some(point) {
+            return;
+        }
+        if self.applied.buttons & !0x78 != 0 {
+            self.control.interact(Interaction::Pointer(point));
+        }
+        self.pointer(point);
+    }
+
+    fn pointer(&mut self, [x, y]: [u16; 2]) {
+        self.pointer = Some([x, y]);
+        let event = ServerEvent::PointerMove {
+            client_id: self.client.id,
+            button_mask: self.applied.buttons,
+            x,
+            y,
+        };
+        let _ = self.client.shared.events.send(event);
     }
 }

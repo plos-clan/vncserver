@@ -57,7 +57,11 @@ impl<T> EventReceiver<T> {
             Err(err) => panic!("eventfd read: {err}"),
         }
 
-        while let Ok(value) = self.receiver.try_recv() {
+        let pending = self.receiver.len();
+        for _ in 0..pending {
+            let Ok(value) = self.receiver.try_recv() else {
+                break;
+            };
             f(value);
         }
     }

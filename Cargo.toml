@@ -10,31 +10,37 @@ opt-level = 3
 panic = "abort"
 codegen-units = 1
 
-[features]
-default = []
-debug-logging = []
-turbojpeg = []
-
 [dependencies]
 argh = "0.1.19"
-bytes = "1.12.1"
+bytes = "1.12.2"
 des = "0.9.0"
-flate2 = "1.1.10"
-libc = "0.2.190"
-log = "0.4.34"
-memmap2 = "0.9.11"
-png = "0.18.1"
-rand = "0.10.3"
+getrandom = { version = "0.4.4", features = ["std"] }
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+libc = "0.2.191"
+linux-raw-sys = { version = "0.12.1", features = ["net"] }
+memmap2 = "0.9.12"
+openh264 = "0.9.10"
+openh264-sys2 = { version = "0.9.10", default-features = false }
+reed-solomon-simd = "3.1.0"
+smallvec = "1.16.6"
+socket2 = { version = "0.6.7", features = ["all"] }
 wayland-client = "0.31.15"
 xkbcommon = "0.9.0"
+yuv = "0.8.23"
+zstd-safe = { version = "8.4.0", default-features = false, features = ["std"] }
 
 [dependencies.rustix]
-version = "1.1.5"
+version = "1.1.6"
 features = ["fs", "event", "pipe"]
 
 [dependencies.tokio]
-version = "1.53.2"
-features = ["rt", "time", "sync", "macros", "net", "io-util"]
+version = "1.54.2"
+features = ["rt", "sync", "macros", "net", "io-util", "time"]
+
+[dependencies.flate2]
+version = "1.1.11"
+default-features = false
+features = ["zlib-rs", "runtime_detection"]
 
 [dependencies.wayland-protocols]
 version = "0.32.13"
@@ -43,3 +49,8 @@ features = ["staging", "client"]
 [dependencies.wayland-protocols-wlr]
 version = "0.3.12"
 features = ["client"]
+
+[dependencies.snow]
+version = "0.10.3"
+default-features = false
+features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"]

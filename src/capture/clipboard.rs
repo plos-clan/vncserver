@@ -1,9 +1,13 @@
 use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::pipe::{PipeFlags, pipe_with};
-use std::io::Read as _;
-use std::io::Write as _;
+use std::io::Write;
 use std::os::fd::AsFd;
+use std::sync::{Arc, OnceLock};
+use tokio::io::AsyncReadExt;
+use tokio::net::unix::pipe::Receiver;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use vncserver::server::protocol::CLIPBOARD_BYTES;
 
 use wayland_client::delegate_noop;
 use wayland_client::protocol::wl_seat::WlSeat;
@@ -23,11 +27,8 @@ const MIME_UTF8: &str = "text/plain;charset=utf-8";
 pub struct Clipboard {
     manager: ExtDataControlManagerV1,
     device: ExtDataControlDeviceV1,
-    queue_handle: QueueHandle<Capture>,
-    pending_offer: Option<ExtDataControlOfferV1>,
-    pending_has_utf8: bool,
+    reading: Option<JoinHandle<()>>,
     source: Option<ExtDataControlSourceV1>,
-    source_text: Option<String>,
     outgoing: mpsc::UnboundedSender<String>,
 }
 
@@ -42,56 +43,59 @@ impl Clipboard {
         Self {
             manager,
             device,
-            queue_handle: queue_handle.clone(),
-            pending_offer: None,
-            pending_has_utf8: false,
+            reading: None,
             source: None,
-            source_text: None,
             outgoing,
         }
     }
 
-    pub fn set_selection(&mut self, text: String) {
-        if self.source_text.as_ref() == Some(&text) {
-            return;
-        }
-        if let Some(old) = self.source.take() {
+    pub fn set_selection(&mut self, text: String, queue: &QueueHandle<Capture>) {
+        self.cancel_read();
+        if let Some(old) = &self.source {
+            let previous = old.data::<Arc<String>>();
+            if previous.is_some_and(|value| **value == text) {
+                return;
+            }
             old.destroy();
         }
-        let source = self.manager.create_data_source(&self.queue_handle, ());
+        let source = self.manager.create_data_source(queue, Arc::new(text));
         source.offer(MIME_UTF8.to_string());
         self.device.set_selection(Some(&source));
         self.source = Some(source);
-        self.source_text = Some(text);
     }
 
-    fn handle_selection(&mut self, offer: Option<ExtDataControlOfferV1>) {
-        let Some(offer) = offer else {
-            return;
-        };
-        if self.source.is_some() {
-            offer.destroy();
-            return;
+    fn cancel_read(&mut self) {
+        if let Some(task) = self.reading.take() {
+            task.abort();
         }
-        let (read_fd, write_fd) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
-        offer.receive(MIME_UTF8.to_string(), write_fd.as_fd());
-        offer.destroy();
-        drop(write_fd);
+    }
 
+    fn selection(&mut self, offer: Option<ExtDataControlOfferV1>) {
+        self.cancel_read();
+        let Some(offer) = offer else { return };
+        let utf8 = offer.data::<OnceLock<()>>().and_then(OnceLock::get);
+        if utf8.is_some() && self.source.is_none() {
+            self.reading = self.receive(&offer);
+        }
+        offer.destroy();
+    }
+
+    fn receive(&self, offer: &ExtDataControlOfferV1) -> Option<JoinHandle<()>> {
+        let (read, write) = pipe_with(PipeFlags::CLOEXEC).ok()?;
+        let pipe = Receiver::from_owned_fd(read).ok()?;
+        offer.receive(MIME_UTF8.to_string(), write.as_fd());
         let sender = self.outgoing.clone();
-        std::thread::spawn(move || {
-            let mut file = std::fs::File::from(read_fd);
-            let mut buf = Vec::new();
-            if file.read_to_end(&mut buf).is_err() {
+        let task = tokio::spawn(async move {
+            let mut text = String::new();
+            let mut input = pipe.take(CLIPBOARD_BYTES as u64 + 1);
+            let Ok(size) = input.read_to_string(&mut text).await else {
                 return;
-            }
-            match String::from_utf8(buf) {
-                Ok(text) if !text.is_empty() => {
-                    let _ = sender.send(text);
-                }
-                Ok(_) | Err(_) => {}
+            };
+            if (1..=CLIPBOARD_BYTES).contains(&size) {
+                let _ = sender.send(text);
             }
         });
+        Some(task)
     }
 }
 
@@ -109,83 +113,67 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for Capture {
         let Some(cb) = capture.clipboard.as_mut() else {
             return;
         };
+        use ext_data_control_device_v1::Event;
         match event {
-            ext_data_control_device_v1::Event::DataOffer { id } => {
-                if let Some(old) = cb.pending_offer.take() {
-                    old.destroy();
-                }
-                cb.pending_offer = Some(id);
-                cb.pending_has_utf8 = false;
-            }
-            ext_data_control_device_v1::Event::Selection { id } => {
-                let offer = cb.pending_offer.take();
-                let has_utf8 = cb.pending_has_utf8;
-                cb.pending_has_utf8 = false;
-                if id.is_some() && has_utf8 {
-                    cb.handle_selection(offer);
-                } else if let Some(o) = offer {
-                    o.destroy();
-                }
-            }
-            ext_data_control_device_v1::Event::Finished => {}
-            ext_data_control_device_v1::Event::PrimarySelection { .. } => {}
+            Event::Selection { id } => cb.selection(id),
+            Event::PrimarySelection { id: Some(offer) } => offer.destroy(),
+            Event::Finished => cb.cancel_read(),
             _ => {}
         }
     }
 
     event_created_child!(Capture, ExtDataControlDeviceV1, [
-        EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+        EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, OnceLock::<()>::new()),
     ]);
 }
 
-impl Dispatch<ExtDataControlOfferV1, ()> for Capture {
+impl Dispatch<ExtDataControlOfferV1, OnceLock<()>> for Capture {
     fn event(
-        capture: &mut Self,
+        _: &mut Self,
         _: &ExtDataControlOfferV1,
         event: ext_data_control_offer_v1::Event,
-        _: &(),
+        utf8: &OnceLock<()>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let ext_data_control_offer_v1::Event::Offer { mime_type } = event
             && mime_type == MIME_UTF8
-            && let Some(cb) = capture.clipboard.as_mut()
         {
-            cb.pending_has_utf8 = true;
+            let _ = utf8.set(());
         }
     }
 }
 
-impl Dispatch<ExtDataControlSourceV1, ()> for Capture {
+impl Dispatch<ExtDataControlSourceV1, Arc<String>> for Capture {
     fn event(
         capture: &mut Self,
         source: &ExtDataControlSourceV1,
         event: ext_data_control_source_v1::Event,
-        _: &(),
+        text: &Arc<String>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        use ext_data_control_source_v1::Event;
         let Some(cb) = capture.clipboard.as_mut() else {
             return;
         };
-        match event {
-            ext_data_control_source_v1::Event::Send { mime_type, fd } => {
-                if mime_type == MIME_UTF8
-                    && let Some(text) = &cb.source_text
-                    && fcntl_setfl(&fd, OFlags::empty()).is_ok()
-                {
-                    let mut file = std::fs::File::from(fd);
-                    let _ = file.write_all(text.as_bytes());
-                }
-            }
-            ext_data_control_source_v1::Event::Cancelled => {
-                source.destroy();
-                if cb.source.as_ref().is_some_and(|s| s.id() == source.id()) {
-                    cb.source = None;
-                    cb.source_text = None;
-                }
-            }
-            _ => {}
+        if cb.source.as_ref() != Some(source) {
+            return;
         }
+        let fd = match event {
+            Event::Send { mime_type, fd } if mime_type == MIME_UTF8 => fd,
+            Event::Cancelled => {
+                source.destroy();
+                cb.source = None;
+                return;
+            }
+            _ => return,
+        };
+        let text = text.clone();
+        tokio::task::spawn_blocking(move || {
+            if fcntl_setfl(&fd, OFlags::empty()).is_ok() {
+                let _ = std::fs::File::from(fd).write_all(text.as_bytes());
+            }
+        });
     }
 }

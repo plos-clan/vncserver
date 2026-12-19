@@ -28,6 +28,30 @@ impl Rect {
         u32::from(self.y) + u32::from(self.height)
     }
 
+    pub(crate) fn relative_to(self, parent: Self) -> Self {
+        Self::new(
+            self.x - parent.x,
+            self.y - parent.y,
+            self.width,
+            self.height,
+        )
+    }
+
+    pub(crate) fn translated(self, parent: Self) -> Self {
+        Self::new(
+            self.x + parent.x,
+            self.y + parent.y,
+            self.width,
+            self.height,
+        )
+    }
+
+    pub fn contains(self, x: u16, y: u16) -> bool {
+        let horizontal = x >= self.x && u32::from(x) < self.right();
+        let vertical = y >= self.y && u32::from(y) < self.bottom();
+        horizontal && vertical
+    }
+
     pub fn intersect(self, other: Self) -> Option<Self> {
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
@@ -52,11 +76,23 @@ impl Rect {
         Self::new(x, y, width, height)
     }
 
-    pub(crate) fn subtract(self, cut: Self, output: &mut Vec<Self>) {
-        let Some(overlap) = self.intersect(cut) else {
-            output.push(self);
-            return;
-        };
+    pub(crate) fn tiles(
+        self,
+        width: u16,
+        height: u16,
+    ) -> impl ExactSizeIterator<Item = Self> + DoubleEndedIterator {
+        let columns = usize::from(self.width.div_ceil(width));
+        let rows = usize::from(self.height.div_ceil(height));
+        (0..columns * rows).map(move |index| {
+            let x = (index % columns) as u16 * width;
+            let y = (index / columns) as u16 * height;
+            let w = width.min(self.width - x);
+            let h = height.min(self.height - y);
+            Self::new(self.x + x, self.y + y, w, h)
+        })
+    }
+
+    pub(crate) fn without(self, overlap: Self) -> impl Iterator<Item = Self> {
         let left = overlap.x - self.x;
         let top = overlap.y - self.y;
         let right = (self.right() - overlap.right()) as u16;
@@ -67,6 +103,6 @@ impl Rect {
             Self::new(self.x, overlap.y, left, overlap.height),
             Self::new(overlap.right() as u16, overlap.y, right, overlap.height),
         ];
-        output.extend(pieces.into_iter().filter(|rect| rect.area() != 0));
+        pieces.into_iter().filter(|rect| rect.area() != 0)
     }
 }

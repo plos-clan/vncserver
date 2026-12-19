@@ -1,0 +1,209 @@
+use super::ReferencePixel;
+use crate::rect::Rect;
+
+const ANCHOR: usize = 8;
+const GRID: usize = 16;
+
+#[derive(Clone, Copy)]
+pub(in crate::server) struct CopyRect {
+    pub source: Rect,
+    pub target: Rect,
+    pub video: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    score: u16,
+    x: usize,
+    y: usize,
+    pixels: [[u8; 4]; ANCHOR],
+}
+
+impl Anchor {
+    fn contrast(pixels: &[[u8; 4]]) -> u16 {
+        let mut score = 0;
+        for &[a, next] in pixels.array_windows::<2>() {
+            let [r, g, b, _] = a;
+            let [red, green, blue, _] = next;
+            let edge = r.abs_diff(red).max(g.abs_diff(green)).max(b.abs_diff(blue));
+            score += u16::from(edge);
+        }
+        score
+    }
+
+    fn positions(center: usize, extent: usize) -> impl Iterator<Item = usize> {
+        (1..=extent / 2).flat_map(move |distance| {
+            let left = center.checked_sub(distance);
+            let right = center + distance;
+            [left, (right < extent).then_some(right)]
+                .into_iter()
+                .flatten()
+        })
+    }
+}
+
+pub(super) struct ScrollSearch<'a> {
+    pub region: Rect,
+    pub current: &'a [[u8; 4]],
+    pub pitch: usize,
+    pub reference: &'a [ReferencePixel],
+    pub stride: usize,
+}
+
+impl ScrollSearch<'_> {
+    pub fn find(&self) -> Option<(CopyRect, bool)> {
+        let width = usize::from(self.region.width);
+        let height = usize::from(self.region.height);
+        let span = width.checked_sub(ANCHOR)?;
+        let mut anchors: [Option<Anchor>; 4] = [None; 4];
+        for index in 0..GRID * GRID {
+            let (row, col) = (index / GRID, index % GRID);
+            let x = Self::sample(span, col, row);
+            let y = Self::sample(height - 1, row, col);
+            let start = y * self.pitch + x;
+            let block = &self.current[start..start + ANCHOR];
+            let offset = y * self.stride + x;
+            let previous = &self.reference[offset..offset + ANCHOR];
+            let differs = previous
+                .iter()
+                .zip(block)
+                .any(|(old, &pixel)| !old.matches(pixel));
+            if !differs {
+                continue;
+            }
+            let score = Anchor::contrast(block);
+            if score == 0 {
+                continue;
+            }
+            let quadrant = 2 * (row / (GRID / 2)) + col / (GRID / 2);
+            let slot = &mut anchors[quadrant];
+            if slot.is_some_and(|a| a.score >= score) {
+                continue;
+            }
+            let pixels = block.try_into().unwrap();
+            let anchor = Anchor {
+                score,
+                x,
+                y,
+                pixels,
+            };
+            *slot = Some(anchor);
+        }
+        self.best_copy(&mut anchors)
+    }
+
+    fn sample(span: usize, band: usize, within: usize) -> usize {
+        let middle = span - 2 * (span / 4);
+        span / 4 + (band * GRID + within) * middle / (GRID * GRID)
+    }
+
+    fn best_copy(&self, anchors: &mut [Option<Anchor>]) -> Option<(CopyRect, bool)> {
+        anchors.sort_unstable_by_key(|a| std::cmp::Reverse(a.as_ref().map(|a| a.score)));
+        let width = usize::from(self.region.width) - ANCHOR + 1;
+        let height = usize::from(self.region.height);
+        let mut best = None;
+        let mut minimum = usize::MAX;
+        let candidates = anchors.iter().flatten().flat_map(|anchor| {
+            let vertical = Anchor::positions(anchor.y, height).map(|y| [anchor.x, y]);
+            let horizontal = Anchor::positions(anchor.x, width).map(|x| [x, anchor.y]);
+            vertical.chain(horizontal).map(move |pos| (anchor, pos))
+        });
+        for (anchor, position) in candidates {
+            if !self.matches(anchor, position) {
+                continue;
+            }
+            let score = self.error(anchor, position, minimum);
+            if score >= minimum {
+                continue;
+            }
+            minimum = score;
+            best = Some((anchor, position));
+            if minimum == 0 {
+                break;
+            }
+        }
+        let (anchor, position) = best?;
+        self.verify(anchor, position)
+    }
+
+    fn matches(&self, anchor: &Anchor, [x, y]: [usize; 2]) -> bool {
+        let start = y * self.stride + x;
+        self.reference[start..]
+            .iter()
+            .zip(&anchor.pixels)
+            .all(|(old, &pixel)| old.matches(pixel))
+    }
+
+    fn error(&self, anchor: &Anchor, [x, y]: [usize; 2], limit: usize) -> usize {
+        let width = usize::from(self.region.width);
+        let height = usize::from(self.region.height);
+        let mut error = 0;
+        for i in 0..GRID * GRID {
+            let u = width / 4 + (i % GRID) * width / (2 * GRID);
+            let v = height / 4 + (i / GRID) * height / (2 * GRID);
+            let prev_x = (u + x).wrapping_sub(anchor.x);
+            let prev_y = (v + y).wrapping_sub(anchor.y);
+            if prev_x >= width || prev_y >= height {
+                error += 1;
+                continue;
+            }
+            let old = self.reference[prev_y * self.stride + prev_x];
+            error += usize::from(!old.matches(self.current[v * self.pitch + u]));
+            if error >= limit {
+                break;
+            }
+        }
+        error
+    }
+
+    fn verify(&self, anchor: &Anchor, [x, y]: [usize; 2]) -> Option<(CopyRect, bool)> {
+        let dx = x.abs_diff(anchor.x) as u16;
+        let dy = y.abs_diff(anchor.y) as u16;
+        let width = self.region.width - dx;
+        let height = self.region.height - dy;
+        let overlap = usize::from(width) * usize::from(height);
+        if overlap <= self.region.area() / 2 {
+            return None;
+        }
+        let sx = x.saturating_sub(anchor.x);
+        let sy = y.saturating_sub(anchor.y);
+        let tx = anchor.x.saturating_sub(x);
+        let ty = anchor.y.saturating_sub(y);
+        let position = |x, y| {
+            Rect::new(
+                self.region.x + x as u16,
+                self.region.y + y as u16,
+                width,
+                height,
+            )
+        };
+        let mut changed = 0;
+        let mut residual = 0;
+        let mut video = false;
+        for row in 0..usize::from(height) {
+            let from = (sy + row) * self.stride + sx;
+            let to = (ty + row) * self.stride + tx;
+            let start = (ty + row) * self.pitch + tx;
+            let pixels = &self.current[start..start + usize::from(width)];
+            let source = &self.reference[from..from + pixels.len()];
+            let old = &self.reference[to..to + pixels.len()];
+            for ((&pixel, src), dst) in pixels.iter().zip(source).zip(old) {
+                residual += usize::from(!src.matches(pixel));
+                changed += usize::from(!dst.matches(pixel));
+                video |= src.0 & ReferencePixel::VIDEO != 0;
+            }
+            if residual > overlap / 8 {
+                return None;
+            }
+        }
+        if changed <= residual * 2 {
+            return None;
+        }
+        let copy = CopyRect {
+            source: position(sx, sy),
+            target: position(tx, ty),
+            video,
+        };
+        Some((copy, residual != 0))
+    }
+}

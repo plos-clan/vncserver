@@ -1,24 +1,17 @@
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 use std::io;
 
-use super::corre::CorRreEncoding;
-use super::hextile::HextileEncoding;
-use super::raw::RawEncoding;
-use super::rre::RreEncoding;
-use super::tight::TightEncoder;
-use super::tightpng::TightPngEncoder;
-use super::zlib::ZlibStream;
-use super::zlibhex::ZlibHexEncoder;
+use super::desktop::{Layout, Shades, Surface};
+use super::h264::Video;
+use super::jpeg::JpegSettings;
+use super::planar::Planar;
+use super::tight::{Filter, Format, TightEncoder};
 use super::zrle::ZrleEncoder;
-use super::{
-    ENCODING_CORRE, ENCODING_HEXTILE, ENCODING_RAW, ENCODING_RRE, ENCODING_TIGHT,
-    ENCODING_TIGHTPNG, ENCODING_ZLIB, ENCODING_ZLIBHEX, ENCODING_ZRLE, ENCODING_ZYWRLE,
-    PixelFormat, zywrle,
-};
+use super::{Algorithm, Compression, Effort, Level, PixelFormat};
 use crate::rect::Rect;
 
 #[derive(Clone, Copy)]
-pub struct Image<'a> {
+pub(crate) struct Image<'a> {
     pub(crate) data: &'a [u8],
     pub(crate) width: u16,
     pub(crate) height: u16,
@@ -26,8 +19,8 @@ pub struct Image<'a> {
 
 impl<'a> Image<'a> {
     pub fn new(data: &'a [u8], width: u16, height: u16) -> io::Result<Self> {
-        let size = usize::from(width) * usize::from(height) * 4;
-        if width == 0 || height == 0 || data.len() != size {
+        let pixels = usize::from(width) * usize::from(height);
+        if width == 0 || height == 0 || pixels.checked_mul(4) != Some(data.len()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "image size"));
         }
         Ok(Self {
@@ -37,216 +30,456 @@ impl<'a> Image<'a> {
         })
     }
 
-    pub(super) fn copy_rect(self, rect: Rect, output: &mut Vec<u8>) {
-        output.clear();
-        output.reserve(rect.area() * 4);
-        for y in rect.y..rect.y + rect.height {
-            let pixel = usize::from(y) * usize::from(self.width);
-            let start = (pixel + usize::from(rect.x)) * 4;
-            let end = start + usize::from(rect.width) * 4;
-            output.extend_from_slice(&self.data[start..end]);
+    pub(super) fn correlated(self) -> bool {
+        let pairs = self.data.as_chunks::<4>().0.windows(2);
+        let step = pairs.len().div_ceil(512).max(1) | 1;
+        let samples = pairs.step_by(step);
+        let count = samples.len();
+        let contrast: usize = samples
+            .map(|pair| {
+                let [r, g, b, _] = pair[0];
+                let [x, y, z, _] = pair[1];
+                usize::from(r.abs_diff(x).max(g.abs_diff(y)).max(b.abs_diff(z)))
+            })
+            .sum();
+        let noise = usize::from(u8::MAX) / 3;
+        contrast < count * noise
+    }
+
+    fn crop(self, rect: Rect, scratch: &'a mut Vec<u8>) -> Self {
+        let data = if rect.width == self.width || rect.height == 1 {
+            let start = usize::from(rect.y) * usize::from(self.width) + usize::from(rect.x);
+            &self.data[start * 4..(start + rect.area()) * 4]
+        } else {
+            scratch.clear();
+            scratch.reserve(rect.area() * 4);
+            for row in self.rows(rect) {
+                scratch.extend_from_slice(row);
+            }
+            scratch.as_slice()
+        };
+        Self {
+            data,
+            width: rect.width,
+            height: rect.height,
         }
+    }
+
+    pub(crate) fn rows(self, rect: Rect) -> impl Iterator<Item = &'a [u8]> {
+        let stride = usize::from(self.width) * 4;
+        let start = usize::from(rect.y) * stride + usize::from(rect.x) * 4;
+        let width = usize::from(rect.width) * 4;
+        self.data[start..]
+            .chunks(stride)
+            .take(usize::from(rect.height))
+            .map(move |row| &row[..width])
     }
 }
 
-pub struct EncodedRect<'a> {
-    pub rect: Rect,
-    pub encoding: i32,
-    pub data: &'a [u8],
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Still {
+    #[default]
+    Raw,
+    Tight(Algorithm),
+    Zrle(Algorithm),
 }
 
-pub(super) struct Options {
-    pub format: PixelFormat,
-    pub quality: u8,
-    pub compression: u8,
+impl Still {
+    const ENCODINGS: [(i32, Self); 5] = [
+        (0, Self::Raw),
+        (7, Self::Tight(Algorithm::Zlib)),
+        (16, Self::Zrle(Algorithm::Zlib)),
+        (26, Self::Tight(Algorithm::Zstd)),
+        (28, Self::Zrle(Algorithm::Zstd)),
+    ];
+
+    fn negotiate(encodings: &[i32]) -> (Self, Option<Algorithm>) {
+        let mut codecs = encodings.iter().filter_map(|id| {
+            Self::ENCODINGS
+                .iter()
+                .find(|(key, _)| key == id)
+                .map(|&(_, codec)| codec)
+        });
+        let primary = codecs.next().unwrap_or_default();
+        let alternative = codecs.find_map(|codec| match codec {
+            Self::Zrle(algorithm) => Some(algorithm),
+            _ => None,
+        });
+        (primary, alternative)
+    }
+
+    fn id(self) -> i32 {
+        let &(id, _) = Self::ENCODINGS
+            .iter()
+            .find(|&&(_, codec)| codec == self)
+            .unwrap();
+        id
+    }
 }
 
-pub struct Encoder {
-    encoding: i32,
-    options: Options,
-    zlib: Option<ZlibStream>,
-    zlibhex: ZlibHexEncoder,
-    zrle: ZrleEncoder,
-    tight: TightEncoder,
-    translated: BytesMut,
-    output: BytesMut,
-    png: TightPngEncoder,
-    tile: Vec<u8>,
-    coefficients: Vec<i32>,
+#[derive(Clone, Copy)]
+struct Options {
+    format: PixelFormat,
+    quality: Option<u8>,
+    compression: u8,
+    primary: Still,
+    alternate: Option<Algorithm>,
+    planar: bool,
 }
 
-impl Default for Encoder {
+impl Options {
+    fn select<'a>(
+        &self,
+        image: Image<'a>,
+        kind: TileKind,
+        shades: &'a mut Shades,
+        detail: bool,
+    ) -> Option<(Image<'a>, Surface)> {
+        let surface = match kind {
+            TileKind::Refined => Surface::Text,
+            TileKind::Original(surface) if !matches!(self.primary, Still::Tight(_)) => {
+                return Some((image, surface));
+            }
+            TileKind::Original(surface @ (Surface::Gradient | Surface::Photo)) => surface,
+            TileKind::Original(_) => Surface::classify(image),
+        };
+        let Some(quality) = self.quality else {
+            return Some((image, surface));
+        };
+        let radius = match surface {
+            Surface::Gradient | Surface::Photo => return Some((image, surface)),
+            Surface::Flat => 14,
+            Surface::Text => 18,
+        };
+        let tolerance: u8 = radius - quality;
+        let tolerance = if detail {
+            tolerance.div_ceil(2)
+        } else {
+            tolerance
+        };
+        match shades.prepare(image, tolerance) {
+            Some(pixels) => Some((pixels, surface)),
+            None if kind == TileKind::Refined => Some((image, surface)),
+            None => None,
+        }
+    }
+
+    fn compression(&self, codec: Algorithm, effort: Effort, surface: Surface) -> Compression {
+        if codec == Algorithm::Zlib {
+            return Compression::Zlib(self.compression);
+        }
+        let profile = self.quality.is_none().then_some(surface);
+        let level = match (effort, profile) {
+            (Effort::Fastest, _) => Level::Fastest,
+            (Effort::Fast, _) => Level::Fast,
+            (Effort::Compact, None) => Level::Compact,
+            (Effort::Balanced, Some(Surface::Flat | Surface::Text)) => Level::Light,
+            _ => Level::Balanced,
+        };
+        Compression::Zstd(level)
+    }
+
+    fn jpeg_quality(&self) -> Option<u8> {
+        const LEVELS: [u8; 10] = [15, 29, 41, 42, 62, 77, 86, 89, 92, 100];
+        if !matches!(self.primary, Still::Tight(_)) {
+            return None;
+        }
+        if !matches!(self.format.bits_per_pixel, 16 | 32) {
+            return None;
+        }
+        LEVELS.get(usize::from(self.quality?)).copied()
+    }
+
+    fn zrle(&self, surface: Surface, pixels: usize, room: usize) -> Option<(Algorithm, usize)> {
+        match self.primary {
+            Still::Zrle(codec) => Some((codec, room)),
+            Still::Tight(_) if surface == Surface::Flat => {
+                let bitmap = pixels.div_ceil(8);
+                Some((self.alternate?, room.min(bitmap + 64)))
+            }
+            _ => None,
+        }
+    }
+
+    fn tile_size(&self, bounds: Rect, limit: usize) -> (u16, u16) {
+        let maximum = limit - 128;
+        let (width, area) = match self.primary {
+            Still::Tight(_) => (bounds.width.min(2048), maximum / 4),
+            Still::Zrle(_) => (bounds.width, maximum / 6),
+            Still::Raw => (bounds.width, maximum / 4),
+        };
+        let width = area.min(usize::from(width)) as u16;
+        let rows = area / usize::from(width);
+        let height = rows.min(usize::from(bounds.height)) as u16;
+        (width, height)
+    }
+}
+
+impl Default for Options {
     fn default() -> Self {
         Self {
-            encoding: ENCODING_RAW,
-            options: Options {
-                format: PixelFormat::rgba32(),
-                quality: 255,
-                compression: 6,
-            },
-            zlib: None,
-            zlibhex: ZlibHexEncoder::default(),
-            zrle: ZrleEncoder::default(),
-            tight: TightEncoder::default(),
-            translated: BytesMut::new(),
-            output: BytesMut::new(),
-            png: TightPngEncoder::default(),
-            tile: Vec::new(),
-            coefficients: Vec::new(),
+            format: PixelFormat::RGBA32,
+            quality: None,
+            compression: 6,
+            primary: Still::Raw,
+            alternate: None,
+            planar: false,
         }
     }
+}
+
+#[derive(Default)]
+pub(crate) struct Encoder {
+    pub(crate) video: Option<Video>,
+    pub(crate) copy_rect: bool,
+    pub pages: bool,
+    planar: Planar,
+    options: Options,
+    layout: Layout,
+    shades: Shades,
+    zrle: ZrleEncoder,
+    tight: TightEncoder,
+    tile: Vec<u8>,
 }
 
 impl Encoder {
-    pub fn set_format(&mut self, format: PixelFormat) -> io::Result<()> {
-        if !format.is_valid() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "pixel format"));
+    pub fn configure(&mut self, format: Option<PixelFormat>, encodings: Option<&[i32]>) {
+        if let Some(format) = format {
+            self.options.format = format;
         }
-        self.options.format = format;
-        Ok(())
-    }
-
-    pub fn select(&mut self, encodings: &[i32]) {
-        self.encoding = encodings
-            .iter()
-            .copied()
-            .find(|encoding| Self::supports(*encoding))
-            .unwrap_or(ENCODING_RAW);
+        let Some(encodings) = encodings else {
+            return;
+        };
+        self.pages = encodings.contains(&super::PAGE);
+        self.options.planar = encodings.contains(&super::PLANAR);
+        self.copy_rect = encodings.contains(&super::ENCODING_COPY_RECT);
+        (self.options.primary, self.options.alternate) = Still::negotiate(encodings);
+        self.options.quality = None;
+        self.options.compression = Options::default().compression;
         for &encoding in encodings {
             match encoding {
-                -32..=-23 => self.options.quality = (encoding + 32) as u8,
+                -32..=-23 => self.options.quality = Some((encoding + 32) as u8),
                 -256..=-247 => self.options.compression = (encoding + 256) as u8,
                 _ => {}
             }
         }
+        self.tight.reset = true;
+        self.video = encodings
+            .contains(&super::ENCODING_H264)
+            .then(|| Video::new(self.options.quality.unwrap_or(6)));
     }
 
-    pub fn supports(encoding: i32) -> bool {
-        matches!(
-            encoding,
-            ENCODING_RAW
-                | ENCODING_RRE
-                | ENCODING_CORRE
-                | ENCODING_HEXTILE
-                | ENCODING_ZLIB
-                | ENCODING_ZLIBHEX
-                | ENCODING_ZRLE
-                | ENCODING_ZYWRLE
-                | ENCODING_TIGHT
-                | ENCODING_TIGHTPNG
-        )
+    pub fn refresh_limit(&self) -> usize {
+        if self.options.primary == Still::Raw && self.options.quality.is_none() {
+            return usize::MAX;
+        }
+        let quality = self.options.quality.unwrap_or(6);
+        usize::from(quality.clamp(3, 6)) * 32 * 1024
+    }
+
+    pub fn independent(&self) -> bool {
+        !matches!(self.options.primary, Still::Zrle(_))
+    }
+
+    pub fn minimum_batch(&self) -> usize {
+        match self.options.primary {
+            Still::Raw => 128 + 4,
+            Still::Tight(_) => 128 + 16 * 8 * 4,
+            Still::Zrle(_) => 128 + 64 * 6,
+        }
+    }
+
+    pub fn tiles(
+        &mut self,
+        image: Image<'_>,
+        crop: Rect,
+        limit: usize,
+    ) -> impl Iterator<Item = (Rect, Surface)> + '_ {
+        let options = self.options;
+        let lossy = options.jpeg_quality().is_some();
+        let estimated = self.tight.entropy.tile_area(limit / 2);
+        let area = estimated.max((limit - 128) / 4);
+        let split = lossy || options.primary == Still::Tight(Algorithm::Zstd);
+        let zones = self.layout.divide(image, crop, split);
+        zones.iter().flat_map(move |&(bounds, surface)| {
+            let (width, height) = if lossy && surface == Surface::Photo {
+                JpegSettings::size(bounds, area)
+            } else {
+                options.tile_size(bounds, limit)
+            };
+            bounds.tiles(width, height).map(move |tile| (tile, surface))
+        })
+    }
+
+    pub fn batch(&mut self, plan: BatchPlan) -> Batch<'_> {
+        if plan.route == Route::Datagram {
+            self.tight.reset = true;
+        }
+        Batch {
+            encoder: self,
+            plan,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Ordered,
+    Datagram,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TileKind {
+    Original(Surface),
+    Refined,
+}
+
+pub(crate) enum Encoded {
+    Written,
+    Split(u16, u16),
+    Full,
+}
+
+pub(crate) struct BatchPlan {
+    pub route: Route,
+    pub effort: Effort,
+    pub detail: bool,
+    pub jpeg_rate: Option<f64>,
+    pub photo_effort: Effort,
+    pub limit: usize,
+}
+
+impl BatchPlan {
+    fn effort(&self, kind: TileKind, filter: &Filter) -> Effort {
+        match (self.effort, kind, filter) {
+            (Effort::Fastest, ..) => Effort::Fastest,
+            (_, TileKind::Original(Surface::Gradient), _) => Effort::Fastest,
+            (_, TileKind::Refined, _) => Effort::Fast,
+            (_, _, Filter::Continuous) => self.photo_effort,
+            _ => self.effort,
+        }
+    }
+
+    fn filter(&self, options: &Options, surface: Surface) -> Filter {
+        if !matches!(options.primary, Still::Tight(_)) {
+            return Filter::Adaptive;
+        }
+        match surface {
+            Surface::Gradient => return Filter::Continuous,
+            Surface::Flat | Surface::Text => return Filter::Adaptive,
+            Surface::Photo => {}
+        }
+        let Some(quality) = options.jpeg_quality() else {
+            return Filter::Continuous;
+        };
+        let settings = JpegSettings {
+            quality,
+            bytes_per_second: self.jpeg_rate,
+        };
+        Filter::Jpeg(settings)
+    }
+}
+
+pub(crate) struct Batch<'a> {
+    encoder: &'a mut Encoder,
+    plan: BatchPlan,
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        if self.plan.route == Route::Datagram {
+            self.encoder.tight.reset = true;
+        }
+    }
+}
+
+impl Batch<'_> {
+    pub fn fit(&self, mut tile: Rect, room: usize, retry: bool) -> Option<Rect> {
+        let safe = room.saturating_sub(16) / 4;
+        if tile.area() <= safe {
+            return Some(tile);
+        }
+        let options = &self.encoder.options;
+        if options.jpeg_quality().is_none() {
+            return (!retry).then_some(tile);
+        }
+        if room < JpegSettings::HEADER {
+            return None;
+        }
+        let estimate = self.encoder.tight.entropy.tile_area(room);
+        let area = if retry {
+            safe
+        } else {
+            (estimate * 7 / 8).max(safe)
+        };
+        if area < tile.area() {
+            (tile.width, tile.height) = JpegSettings::size(tile, area);
+        }
+        Some(tile)
     }
 
     pub fn encode(
         &mut self,
-        image: Image<'_>,
-        mut emit: impl FnMut(EncodedRect<'_>),
-    ) -> io::Result<()> {
-        if self.encoding == ENCODING_TIGHT {
-            self.tight.encode(image, &self.options, &mut emit);
-            return Ok(());
-        }
-
-        let (width, height) = match self.encoding {
-            ENCODING_CORRE => (image.width.min(255), image.height.min(255)),
-            ENCODING_TIGHTPNG => {
-                let width = image.width.min(2048);
-                let rows = (0x3f_ffff - 1024) / (usize::from(width) * 4);
-                (width, usize::from(image.height).min(rows) as u16)
+        source: Image<'_>,
+        tile: Rect,
+        kind: TileKind,
+        output: &mut BytesMut,
+    ) -> io::Result<Encoded> {
+        let encoder = &mut *self.encoder;
+        let options = &encoder.options;
+        let image = source.crop(tile, &mut encoder.tile);
+        let start = output.len();
+        let selected = options.select(image, kind, &mut encoder.shades, self.plan.detail);
+        let (pixels, surface) = match selected {
+            Some(pair) => pair,
+            None => {
+                if let Some((w, h)) = Shades::subdivision(tile) {
+                    return Ok(Encoded::Split(w, h));
+                }
+                (image, Surface::Text)
             }
-            _ => (image.width, image.height),
         };
-        if (width, height) == (image.width, image.height) {
-            self.encode_payload(image)?;
-            let encoded = EncodedRect {
-                rect: Rect::new(0, 0, width, height),
-                encoding: self.encoding,
-                data: &self.output,
-            };
-            emit(encoded);
-            return Ok(());
+        let filter = self.plan.filter(options, surface);
+        let effort = self.plan.effort(kind, &filter);
+        let compression = |codec| options.compression(codec, effort, surface);
+        let limit = self.plan.limit;
+        let remaining = limit.saturating_sub(start + 8);
+        if self.plan.route == Route::Ordered
+            && let Some((codec, room)) = options.zrle(surface, tile.area(), remaining)
+            && encoder.zrle.prepare(pixels, &options.format, room)
+        {
+            output.put_i32(Still::Zrle(codec).id());
+            encoder.zrle.write(compression(codec), output)?;
+            return Ok(Encoded::Written);
         }
-
-        let mut tile = std::mem::take(&mut self.tile);
-        for y in (0..image.height).step_by(usize::from(height)) {
-            for x in (0..image.width).step_by(usize::from(width)) {
-                let tile_width = width.min(image.width - x);
-                let tile_height = height.min(image.height - y);
-                let rect = Rect::new(x, y, tile_width, tile_height);
-                image.copy_rect(rect, &mut tile);
-                let cropped = Image::new(&tile, tile_width, tile_height)?;
-                self.encode_payload(cropped)?;
-                let encoded = EncodedRect {
-                    rect,
-                    encoding: self.encoding,
-                    data: &self.output,
-                };
-                emit(encoded);
+        let planar = options.planar && options.format == PixelFormat::RGBA32;
+        let photo = surface == Surface::Photo && matches!(filter, Filter::Continuous);
+        match options.primary {
+            Still::Raw => {
+                output.put_i32(0);
+                options.format.translate_into(image.data, output);
             }
+            Still::Tight(Algorithm::Zstd) if planar && photo && pixels.correlated() => {
+                output.put_i32(super::PLANAR);
+                encoder.planar.encode(pixels, output)?;
+            }
+            Still::Tight(codec) => {
+                output.put_i32(options.primary.id());
+                let format = Format::new(options.format, compression(codec), filter);
+                encoder.tight.encode(pixels, format, output)?;
+            }
+            Still::Zrle(_) => return Ok(Encoded::Full),
         }
-        self.tile = tile;
-        Ok(())
-    }
-
-    fn encode_payload(&mut self, image: Image<'_>) -> io::Result<()> {
-        self.output.clear();
-        let format = &self.options.format;
-        let compression = self.options.compression;
-        match self.encoding {
-            ENCODING_RAW => RawEncoding::encode(image, format, &mut self.output),
-            ENCODING_RRE => RreEncoding::encode(image, format, &mut self.output),
-            ENCODING_CORRE => CorRreEncoding::encode(image, format, &mut self.output),
-            ENCODING_HEXTILE => {
-                HextileEncoding::encode(image, format, &mut self.output);
+        if output.len() > limit {
+            encoder.tight.reset = true;
+            let raw = image.data.len() + 4;
+            if start + raw > limit {
+                return Ok(Encoded::Full);
             }
-            ENCODING_TIGHTPNG => {
-                self.png.encode(image, compression, &mut self.output)?;
-            }
-            ENCODING_ZLIBHEX => {
-                self.zlibhex
-                    .encode(image, format, compression, &mut self.output)?;
-            }
-            ENCODING_ZLIB => {
-                self.translated.clear();
-                format.translate_into(image.data, &mut self.translated);
-                let stream = self
-                    .zlib
-                    .get_or_insert_with(|| ZlibStream::new(compression));
-                stream.write_block(&self.translated, &mut self.output)?;
-            }
-            ENCODING_ZRLE | ENCODING_ZYWRLE => self.encode_zrle(image)?,
-            _ => unreachable!("selected encoding"),
+            output.truncate(start);
+            output.put_i32(Still::Raw.id());
+            options.format.translate_into(image.data, output);
         }
-        Ok(())
-    }
-
-    fn encode_zrle(&mut self, image: Image<'_>) -> io::Result<()> {
-        let size = Rect::new(0, 0, image.width, image.height);
-        let quality = self.options.quality;
-        let level = match quality {
-            0..=2 => 3,
-            3..=5 => 2,
-            6..=8 => 1,
-            _ => 0,
-        };
-        let transformed = if self.encoding == ENCODING_ZYWRLE && level != 0 {
-            self.coefficients.resize(size.area(), 0);
-            zywrle::zywrle_analyze(
-                image.data,
-                usize::from(image.width),
-                usize::from(image.height),
-                level,
-                &mut self.coefficients,
-            )
-        } else {
-            None
-        };
-        let data = transformed.as_deref().unwrap_or(image.data);
-        self.translated.clear();
-        self.options
-            .format
-            .translate_into(data, &mut self.translated);
-        self.zrle
-            .encode(&self.translated, size, &self.options, &mut self.output)
+        Ok(Encoded::Written)
     }
 }
