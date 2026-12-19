@@ -2,7 +2,8 @@ use bytes::BytesMut;
 use std::io;
 use zstd_safe::{CCtx, compress_bound, get_error_name};
 
-use super::{Image, Level};
+use super::Image;
+use super::compression::Level;
 
 #[derive(Default)]
 pub(super) struct Planar {
@@ -17,7 +18,7 @@ impl Planar {
         level: Level,
         output: &mut BytesMut,
     ) -> io::Result<()> {
-        let pixels = image.data.as_chunks::<4>().0;
+        let pixels = image.pixels;
         let count = pixels.len();
         let bytes = count * 3;
         if bytes > self.planes.len() {

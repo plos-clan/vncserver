@@ -37,15 +37,16 @@ impl<'a> Updates<'a> {
 
     pub async fn run(mut self, mut renderer: Box<Renderer>) -> io::Result<()> {
         loop {
+            let changed = self.rendering.changed(&renderer);
             tokio::select! {
                 Some(reply) = self.replies.recv() => self.write_reply(reply).await?,
-                packet = self.clipboard.recv() => self.write_clipboard(packet).await?,
-                () = self.rendering.changed(&renderer) => renderer = self.update(renderer).await?,
+                packet = self.clipboard.recv() => self.clipboard(packet).await?,
+                () = changed => renderer = self.update(renderer).await?,
             }
         }
     }
 
-    async fn write_clipboard(&mut self, packet: Result<Bytes, RecvError>) -> io::Result<()> {
+    async fn clipboard(&mut self, packet: Result<Bytes, RecvError>) -> io::Result<()> {
         match packet {
             Ok(bytes) => self.writer.write_all(&bytes).await,
             Err(RecvError::Lagged(_)) => Ok(()),
@@ -54,7 +55,7 @@ impl<'a> Updates<'a> {
     }
 
     async fn update(&mut self, renderer: Box<Renderer>) -> io::Result<Box<Renderer>> {
-        let mut renderer = self.rendering.run(renderer).await?;
+        let mut renderer = self.rendering.clone().run(renderer).await?;
         if let Some(frame) = renderer.transmission.take() {
             let mut media = self.rendering.media.lock().unwrap();
             media.enqueue(frame, &mut renderer.output);
@@ -68,27 +69,28 @@ impl<'a> Updates<'a> {
         Ok(renderer)
     }
 
+    async fn next_reply(&mut self, flow: Flow, bytes: usize) -> Option<ServerReply> {
+        if flow == Flow::Direct {
+            return self.replies.try_recv().ok();
+        }
+        let size = bytes + ServerReply::PROBE_BYTES;
+        let delivery = &self.rendering.delivery;
+        loop {
+            if delivery.lock().unwrap().permits(flow, size) {
+                return None;
+            }
+            tokio::select! {
+                () = self.rendering.credit.notified() => {}
+                Some(reply) = self.replies.recv() => return Some(reply),
+            }
+        }
+    }
+
     async fn prepare_write(&mut self, renderer: &mut Renderer) -> io::Result<()> {
         let flow = renderer.flow;
         let bytes = renderer.output.len();
         let mut ends = 0;
-        loop {
-            let reply = if flow == Flow::Direct {
-                let Ok(reply) = self.replies.try_recv() else {
-                    break;
-                };
-                reply
-            } else {
-                let size = bytes + ServerReply::PROBE_BYTES;
-                let permitted = self.rendering.delivery.lock().unwrap().permits(flow, size);
-                if permitted {
-                    break;
-                }
-                tokio::select! {
-                    () = self.rendering.credit.notified() => continue,
-                    Some(reply) = self.replies.recv() => reply,
-                }
-            };
+        while let Some(reply) = self.next_reply(flow, bytes).await {
             if matches!(reply, ServerReply::End) {
                 ends += 1;
             } else {

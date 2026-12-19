@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::ReadHalf;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast::Receiver, mpsc};
 
 use super::datagram::{BODY, Command, Hub, Packet};
 use super::delivery::{Delivery, Transport};
@@ -17,7 +17,7 @@ use super::vnc::{Client, ServerEvent};
 use crate::encoding::PixelFormat;
 
 impl Client {
-    pub async fn run(mut self, mut stream: TcpStream, clipboard: broadcast::Receiver<Bytes>) {
+    pub async fn run(mut self, mut stream: TcpStream, clipboard: Receiver<Bytes>) {
         let mut buffer = BytesMut::new();
         let init = self.handshake(&mut stream, &mut buffer).await;
         let (rendering, renderer) = match init {
@@ -184,28 +184,23 @@ impl Input<'_> {
     }
 
     async fn dispatch(&mut self, message: ClientMessage) -> io::Result<()> {
+        use ClientMessage::*;
+
         let mut reply = None;
         match message {
-            ClientMessage::Datagram(answer) => self.register(&answer)?,
-            ClientMessage::Receipt { sequence, loss } => {
-                let mut media = self.control.media.lock().unwrap();
-                if media.receipt(sequence, loss) {
-                    self.control.credit.notify_one();
-                }
-            }
-            ClientMessage::FenceRequest { reply: bytes } => reply = Some(ServerReply::Fence(bytes)),
-            ClientMessage::FenceResponse(Some(end)) => self.acknowledge(end),
-            ClientMessage::FenceResponse(None) => {}
-            ClientMessage::Display(command) => reply = self.display(command)?,
-            ClientMessage::Key { down, key } => {
+            Datagram(answer) => self.register(&answer)?,
+            Receipt { sequence, loss } => self.control.receipt(sequence, loss),
+            FenceRequest(bytes) => reply = Some(ServerReply::Fence(bytes)),
+            FenceResponse(Some(end)) => self.acknowledge(end),
+            FenceResponse(None) => {}
+            Display(command) => reply = self.display(command)?,
+            Key { down, key } => {
                 self.reliable.edge += 1;
                 self.key(self.reliable.edge, down, key);
             }
-            ClientMessage::Pointer { buttons, x, y } => self.sample(buttons, [x, y]),
-            ClientMessage::Motion { serial, point } => {
-                self.motion(self.reliable.edge, serial, point)
-            }
-            ClientMessage::CutText(text) => {
+            Pointer { buttons, x, y } => self.sample(buttons, [x, y]),
+            Motion { serial, point } => self.motion(self.reliable.edge, serial, point),
+            CutText(text) => {
                 self.reliable.edge += 1;
                 self.applied.edge = self.reliable.edge;
                 let client_id = self.client.id;
@@ -254,7 +249,7 @@ impl Input<'_> {
 
     fn datagram(&mut self, packet: Packet) {
         let mut buf = [0; BODY];
-        let command = self.control.media.lock().unwrap().receive(packet, &mut buf);
+        let command = self.control.media.lock().unwrap().read(packet, &mut buf);
         let Some(command) = command else {
             return;
         };
@@ -283,16 +278,14 @@ impl Input<'_> {
     }
 
     fn sample(&mut self, buttons: u8, point: [u16; 2]) {
-        if buttons == self.reliable.buttons {
-            let current = self.reliable.edge == self.applied.edge && self.applied.motion == 0;
-            if current {
-                self.pointer(point, buttons);
-            }
-            return;
+        if buttons != self.reliable.buttons {
+            self.reliable.edge += 1;
+            self.reliable.buttons = buttons;
+            return self.buttons(self.reliable.edge, buttons, point);
         }
-        self.reliable.edge += 1;
-        self.reliable.buttons = buttons;
-        self.buttons(self.reliable.edge, buttons, point);
+        if self.reliable.edge == self.applied.edge && self.applied.motion == 0 {
+            self.pointer(point, buttons);
+        }
     }
 
     fn history(&mut self, mut bytes: &[u8]) {

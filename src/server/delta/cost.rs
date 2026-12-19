@@ -47,18 +47,18 @@ impl Cost {
         }
     }
 
-    pub fn choose(&mut self, pixels: usize, budget: Option<Budget>, limit: usize) -> Effort {
+    pub fn choose(&mut self, area: usize, link: Option<Budget>, limit: usize) -> Effort {
         use Effort::*;
 
         if self.pixels == 0.0 {
             return Compact;
         }
-        let scale = (pixels as f64 / self.pixels).min(limit as f64 / self.bytes);
+        let scale = (area as f64 / self.pixels).min(limit as f64 / self.bytes);
         let cpu = scale * self.frames;
         if cpu <= 0.125 {
             return Compact;
         }
-        let allowance = budget.map_or(1.0, |link| {
+        let allowance = link.map_or(1.0, |link| {
             let transfer = scale * self.bytes / link.bytes as f64;
             (transfer / Self::TRANSFER_RATIO).clamp(0.5, 1.0)
         });

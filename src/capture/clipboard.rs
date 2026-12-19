@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use vncserver::server::protocol::CLIPBOARD_BYTES;
 
 use wayland_client::delegate_noop;
+use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, event_created_child};
 
@@ -32,21 +33,24 @@ pub struct Clipboard {
     outgoing: mpsc::UnboundedSender<String>,
 }
 
+delegate_noop!(Capture: ignore WlSeat);
+
 impl Clipboard {
-    pub fn new(
-        manager: ExtDataControlManagerV1,
-        seat: &WlSeat,
-        queue_handle: &QueueHandle<Capture>,
+    pub fn bind(
+        globals: &GlobalList,
+        queue: &QueueHandle<Capture>,
         outgoing: mpsc::UnboundedSender<String>,
-    ) -> Self {
-        let device = manager.get_data_device(seat, queue_handle, ());
-        Self {
+    ) -> Option<Self> {
+        let manager: ExtDataControlManagerV1 = globals.bind(queue, 1..=1, ()).ok()?;
+        let seat: WlSeat = globals.bind(queue, 1..=9, ()).ok()?;
+        let device = manager.get_data_device(&seat, queue, ());
+        Some(Self {
             manager,
             device,
             reading: None,
             source: None,
             outgoing,
-        }
+        })
     }
 
     pub fn set_selection(&mut self, text: String, queue: &QueueHandle<Capture>) {

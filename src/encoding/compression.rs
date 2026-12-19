@@ -1,6 +1,6 @@
 use bytes::BytesMut;
 use flate2::{Compress, FlushCompress};
-use std::io;
+use std::io::{self, Result};
 use zstd_safe::zstd_sys::ZSTD_EndDirective::{self, ZSTD_e_end, ZSTD_e_flush};
 use zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, ResetDirective};
 
@@ -40,7 +40,7 @@ struct Zstd {
 }
 
 impl Zstd {
-    fn new() -> io::Result<Self> {
+    fn new() -> Result<Self> {
         let mut context = CCtx::try_create().ok_or(io::ErrorKind::OutOfMemory)?;
         context
             .set_parameter(CParameter::WindowLog(20))
@@ -55,7 +55,7 @@ impl Zstd {
         io::Error::other(zstd_safe::get_error_name(code))
     }
 
-    fn write(&mut self, level: Level, input: &[u8], output: &mut BytesMut) -> io::Result<()> {
+    fn write(&mut self, level: Level, input: &[u8], output: &mut BytesMut) -> Result<()> {
         if self.active != Some(level) {
             if self.active.is_some() {
                 self.compress(&[], output, ZSTD_e_end)?;
@@ -72,7 +72,7 @@ impl Zstd {
         input: &[u8],
         output: &mut BytesMut,
         directive: ZSTD_EndDirective,
-    ) -> io::Result<()> {
+    ) -> Result<()> {
         let mut src = InBuffer::around(input);
         let mut reserve = zstd_safe::compress_bound(input.len());
         loop {
@@ -97,7 +97,7 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    pub fn reset(&mut self) -> io::Result<()> {
+    pub fn reset(&mut self) -> Result<()> {
         if let Some(z) = &mut self.deflate {
             z.reset();
         }
@@ -115,7 +115,7 @@ impl Stream {
         compression: Compression,
         input: &[u8],
         output: &mut BytesMut,
-    ) -> io::Result<()> {
+    ) -> Result<()> {
         let level = match compression {
             Compression::Zlib(level) => return self.deflate(level, input, output),
             Compression::Zstd(level) => level,
@@ -127,22 +127,23 @@ impl Stream {
         encoder.write(level, input, output)
     }
 
-    fn deflate(&mut self, level: u8, mut input: &[u8], output: &mut BytesMut) -> io::Result<()> {
-        let compressor = self
-            .deflate
-            .get_or_insert_with(|| Compress::new(flate2::Compression::new(u32::from(level)), true));
-        let mut reserve = input.len() + input.len() / 1000 + 64;
+    fn deflate(&mut self, level: u8, mut src: &[u8], dst: &mut BytesMut) -> Result<()> {
+        let compressor = self.deflate.get_or_insert_with(|| {
+            let level = flate2::Compression::new(u32::from(level));
+            Compress::new(level, true)
+        });
+        let mut reserve = src.len() + src.len() / 1000 + 64;
         loop {
-            let start = output.len();
-            output.resize(start + reserve, 0);
+            let start = dst.len();
+            dst.resize(start + reserve, 0);
             let before_in = compressor.total_in();
             let before_out = compressor.total_out();
-            compressor.compress(input, &mut output[start..], FlushCompress::Sync)?;
+            compressor.compress(src, &mut dst[start..], FlushCompress::Sync)?;
             let consumed = (compressor.total_in() - before_in) as usize;
             let produced = (compressor.total_out() - before_out) as usize;
-            output.truncate(start + produced);
-            input = &input[consumed..];
-            if input.is_empty() && produced < reserve {
+            dst.truncate(start + produced);
+            src = &src[consumed..];
+            if src.is_empty() && produced < reserve {
                 return Ok(());
             }
             if consumed == 0 && produced == 0 {

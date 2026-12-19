@@ -1,136 +1,108 @@
-use bytes::{Buf, BufMut, BytesMut};
-use std::io;
-
-mod common;
+mod batch;
 mod compression;
-mod desktop;
+mod format;
 mod h264;
-mod jpeg;
+mod image;
+mod layout;
+mod palette;
 mod planar;
-mod session;
+mod selection;
 mod tight;
-mod translate;
 mod zrle;
 
+use crate::rect::Rect;
+pub(crate) use batch::{Batch, BatchPlan, Encoded, Fidelity, Route, TileKind};
+use compression::Algorithm;
 pub(crate) use compression::Effort;
-use compression::{Algorithm, Compression, Level, Stream};
-pub(crate) use desktop::Surface;
+pub use format::PixelFormat;
+use h264::Video;
 pub(crate) use h264::{Picture, VideoBudget};
-pub(crate) use session::{
-    Batch, BatchPlan, Encoded, Encoder, Fidelity, Image, Route, Selection, TileKind,
-};
+use image::Region;
+pub(crate) use image::{Image, Rgba};
+use layout::Layout;
+pub(crate) use layout::Surface;
+use planar::Planar;
+pub(crate) use selection::Selection;
+use selection::{Options, Still};
+use tight::{JpegSettings, TightEncoder};
+use zrle::ZrleEncoder;
 
 pub(crate) const ENCODING_COPY_RECT: i32 = 1;
 const PLANAR: i32 = i32::from_be_bytes(*b"VPD1");
 pub(crate) const PAGE: i32 = i32::from_be_bytes(*b"VPG1");
 pub(crate) const ENCODING_H264: i32 = 50;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PixelFormat {
-    bits_per_pixel: u8,
-    depth: u8,
-    big_endian_flag: u8,
-    red_max: u16,
-    green_max: u16,
-    blue_max: u16,
-    red_shift: u8,
-    green_shift: u8,
-    blue_shift: u8,
+#[derive(Default)]
+pub(crate) struct Encoder {
+    pub(crate) video: Option<Video>,
+    pub(crate) copy_rect: bool,
+    pub(crate) pages: bool,
+    planar: Planar,
+    options: Options,
+    format: PixelFormat,
+    layout: Layout,
+    crop: Vec<Rgba>,
+    zrle: ZrleEncoder,
+    tight: TightEncoder,
 }
 
-impl PixelFormat {
-    pub const RGBA32: Self = Self {
-        bits_per_pixel: 32,
-        depth: 24,
-        big_endian_flag: 0,
-        red_max: 255,
-        green_max: 255,
-        blue_max: 255,
-        red_shift: 0,
-        green_shift: 8,
-        blue_shift: 16,
-    };
-
-    fn is_valid(&self) -> bool {
-        if !matches!(self.bits_per_pixel, 8 | 16 | 32) {
-            return false;
+impl Encoder {
+    pub fn configure(&mut self, format: Option<PixelFormat>, codecs: Option<Selection>) {
+        if let Some(format) = format {
+            self.format = format;
         }
-        if self.depth == 0 || self.depth > self.bits_per_pixel {
-            return false;
+        if let Some(selected) = codecs {
+            self.options = selected.options;
+            self.pages = selected.pages;
+            self.copy_rect = selected.copy_rect;
+            self.video = selected
+                .video
+                .then(|| Video::new(self.options.quality.unwrap_or(6)));
         }
-        if self.big_endian_flag > 1 {
-            return false;
-        }
-
-        let components = [
-            (self.red_max, self.red_shift),
-            (self.green_max, self.green_shift),
-            (self.blue_max, self.blue_shift),
-        ];
-        let mut mask = 0_u64;
-        let mut depth = 0;
-        for (max, shift) in components {
-            let bits = max.count_ones();
-            if max == 0 || u32::from(max) != (1_u32 << bits) - 1 {
-                return false;
-            }
-            if u32::from(shift) + bits > u32::from(self.bits_per_pixel) {
-                return false;
-            }
-            let component = u64::from(max) << shift;
-            if mask & component != 0 {
-                return false;
-            }
-            mask |= component;
-            depth += bits;
-        }
-        depth <= u32::from(self.depth)
+        self.tight.reset = true;
     }
 
-    pub fn write_to(&self, buf: &mut BytesMut) {
-        buf.put_u8(self.bits_per_pixel);
-        buf.put_u8(self.depth);
-        buf.put_u8(self.big_endian_flag);
-        buf.put_u8(1);
-        buf.put_u16(self.red_max);
-        buf.put_u16(self.green_max);
-        buf.put_u16(self.blue_max);
-        buf.put_u8(self.red_shift);
-        buf.put_u8(self.green_shift);
-        buf.put_u8(self.blue_shift);
-        buf.put_bytes(0, 3); // padding
+    pub fn refresh_limit(&self) -> usize {
+        if self.options.primary == Still::Raw && self.options.quality.is_none() {
+            return usize::MAX;
+        }
+        let quality = self.options.quality.unwrap_or(6);
+        usize::from(quality.clamp(3, 6)) * 32 * 1024
     }
 
-    pub fn from_bytes(buf: &mut impl Buf) -> io::Result<Self> {
-        if buf.remaining() < 16 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Not enough bytes for PixelFormat",
-            ));
-        }
+    pub fn independent(&self) -> bool {
+        !matches!(self.options.primary, Still::Zrle(_))
+    }
 
-        let bits_per_pixel = buf.get_u8();
-        let depth = buf.get_u8();
-        let big_endian_flag = buf.get_u8();
-        let true_color = buf.get_u8();
-        let format = Self {
-            bits_per_pixel,
-            depth,
-            big_endian_flag,
-            red_max: buf.get_u16(),
-            green_max: buf.get_u16(),
-            blue_max: buf.get_u16(),
-            red_shift: buf.get_u8(),
-            green_shift: buf.get_u8(),
-            blue_shift: buf.get_u8(),
-        };
-        buf.advance(3);
-        if true_color != 1 || !format.is_valid() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid pixel format",
-            ));
+    pub fn minimum_batch(&self) -> usize {
+        match self.options.primary {
+            Still::Raw => 128 + 4,
+            Still::Tight(_) => 128 + 16 * 8 * 4,
+            Still::Zrle(_) => 128 + 64 * 6,
         }
-        Ok(format)
+    }
+
+    pub fn tiles(
+        &mut self,
+        image: Image<'_>,
+        crop: Rect,
+        limit: usize,
+    ) -> impl Iterator<Item = (Rect, Surface)> + '_ {
+        let options = self.options;
+        let photo_area = options.jpeg_quality(self.format).map(|_| {
+            let estimated = self.tight.entropy.tile_area(limit / 2);
+            estimated.max((limit - 128) / 4)
+        });
+        let zstd = options.primary == Still::Tight(Algorithm::Zstd);
+        let split = photo_area.is_some() || zstd;
+        let region = Region { image, rect: crop };
+        let zones = self.layout.divide(region, split);
+        zones.iter().flat_map(move |&(bounds, surface)| {
+            let (width, height) = match (surface, photo_area) {
+                (Surface::Photo, Some(area)) => JpegSettings::size(bounds, area),
+                _ => options.tile_size(bounds, limit),
+            };
+            bounds.tiles(width, height).map(move |tile| (tile, surface))
+        })
     }
 }

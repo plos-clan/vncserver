@@ -123,16 +123,13 @@ impl Impact {
 
     pub fn replaces(&self, earlier: &Self) -> bool {
         use Content::*;
-        match earlier.content {
-            Page { generation, last } => {
-                let same = matches!(self.content, Page { generation: id, .. } if id == generation);
-                return !last && !same;
-            }
-            Video { .. } => {
-                let restart = matches!(self.content, Video { key: true });
-                return restart && self.changed == earlier.changed;
-            }
-            Still | Copy => {}
+        match (earlier.content, self.content) {
+            (Page { last: true, .. }, _) => return false,
+            (Page { generation: a, .. }, Page { generation: b, .. }) => return a != b,
+            (Page { .. }, _) => return true,
+            (Video { .. }, Video { key: true }) => return self.changed == earlier.changed,
+            (Video { .. }, _) => return false,
+            (Still | Copy, _) => {}
         }
         if self.changed.is_empty() || self.dependent() {
             return false;

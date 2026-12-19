@@ -304,8 +304,8 @@ impl Media {
             Some(until) => return Route::Draining(until),
             None => {}
         }
-        let probing =
-            self.sequence == 0 && peer.route.as_ref().is_none_or(|r| r.valid_until.is_none());
+        let validated = peer.route.as_ref().and_then(|r| r.valid_until);
+        let probing = self.sequence == 0 && validated.is_none();
         let until = self.last_activity + self.deadline();
         if probing && Instant::now() < until {
             Route::Draining(until)
@@ -349,19 +349,20 @@ impl Media {
 
     fn retry_index(&self) -> Option<usize> {
         let isolated = self.sent.len() == 1;
+        let eligible = |flight: &Flight| {
+            let frame = &flight.frame;
+            if frame.count() != 1 || flight.retry >= frame.timing.expires {
+                return false;
+            }
+            let early = flight.retry < flight.pacing.start + self.rtt;
+            isolated || frame.flow == Flow::Feedback && early
+        };
         self.sent
             .iter()
             .enumerate()
-            .filter_map(|(index, flight)| {
-                if flight.frame.count() != 1 || flight.retry >= flight.frame.timing.expires {
-                    return None;
-                }
-                let feedback = flight.frame.flow == Flow::Feedback;
-                let early = flight.retry < flight.pacing.start + self.rtt;
-                (isolated || feedback && early).then_some((flight.retry, index))
-            })
-            .min()
-            .map(|(_, index)| index)
+            .filter(|(_, flight)| eligible(flight))
+            .min_by_key(|(_, flight)| flight.retry)
+            .map(|(index, _)| index)
     }
 
     fn path_deadline(&self, flight: &Flight) -> Option<Instant> {
@@ -552,16 +553,17 @@ impl Media {
             if flight.next < flight.frame.count() {
                 return true;
             }
+            let wire = &flight.wire;
+            let sent = wire.source + wire.parity + wire.repairs;
+            if sent >= remaining {
+                return true;
+            }
+            remaining -= sent;
             if flight.frame.impact.content == Content::Copy {
                 depth += FRAME_BUDGET;
-                if depth > lifetime && oldest.elapsed() > self.rtt + FRAME_BUDGET {
-                    return true;
-                }
             }
-            let wire = &flight.wire;
-            remaining = remaining.saturating_sub(wire.source + wire.parity + wire.repairs);
         }
-        remaining == 0
+        depth > lifetime && oldest.elapsed() > self.rtt + FRAME_BUDGET
     }
 
     pub fn transmit(&mut self) -> Option<Instant> {
@@ -584,7 +586,7 @@ impl Media {
             .map(|due| due.min(expiry))
     }
 
-    pub fn receive<'a>(&mut self, packet: Packet, buf: &'a mut [u8]) -> Option<Command<'a>> {
+    pub fn read<'a>(&mut self, packet: Packet, buf: &'a mut [u8]) -> Option<Command<'a>> {
         let peer = self.peer.as_mut()?;
         let pending = peer.deadline().is_none();
         let (size, newest) = peer.receive(packet, buf)?;
@@ -646,7 +648,9 @@ impl Media {
             self.acknowledge(index, timing);
         }
         match report.recovery {
-            Recovery::Receiving { sequence, spacing } if newest => self.progress(sequence, spacing),
+            Recovery::Receiving { sequence, spacing } if newest => {
+                self.progress(sequence, spacing);
+            }
             Recovery::Complete | Recovery::Receiving { .. } => {}
             Recovery::Reset(failed) => {
                 let oldest = self.sent.front().map(|flight| flight.stamp.sequence);

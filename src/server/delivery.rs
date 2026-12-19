@@ -165,7 +165,7 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
-    const MIN_FRAME: usize = ServerReply::PROBE_BYTES + 4 + FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
+    const MIN_FRAME: usize = ServerReply::PROBE_BYTES + FrameUpdate::MIN_BYTES;
 
     pub fn new(segment: usize) -> Self {
         Self {
@@ -260,14 +260,14 @@ impl Delivery {
         end
     }
 
-    pub fn acknowledge(&mut self, end: u64, transport: impl FnOnce() -> Transport) -> bool {
+    pub fn acknowledge(&mut self, end: u64, sample: impl FnOnce() -> Transport) -> bool {
         let Some(index) = self.flights.iter().position(|flight| flight.end == end) else {
             return false;
         };
         let flight = self.flights.drain(..=index).next_back().unwrap();
         let delivered = (end - self.confirmed) as usize;
         self.confirmed = end;
-        self.measure(flight, delivered, transport());
+        self.measure(flight, delivered, sample());
         true
     }
 

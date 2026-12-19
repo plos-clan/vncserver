@@ -12,6 +12,7 @@ use super::Framebuffer;
 use super::audit::{Audit, AuditOutput};
 use super::auth::VncAuth;
 use super::datagram::Hub;
+use super::protocol::CLIPBOARD_BYTES;
 use crate::rect::Rect;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -141,12 +142,10 @@ impl VncServer {
     }
 
     pub fn send_cut_text_to_all(&self, text: String) {
-        if self.clipboard.receiver_count() == 0 || text.len() > super::protocol::CLIPBOARD_BYTES {
+        if self.clipboard.receiver_count() == 0 || text.len() > CLIPBOARD_BYTES {
             return;
         }
-        let Ok(length) = u32::try_from(text.len()) else {
-            return;
-        };
+        let length = text.len() as u32;
         let mut packet = BytesMut::with_capacity(8 + text.len());
         packet.extend_from_slice(&[3, 0, 0, 0]);
         packet.put_u32(length);
@@ -166,10 +165,10 @@ impl VncServer {
             tasks.spawn(async move { port.run().await });
         }
         loop {
-            let idle = tasks.is_empty();
+            let accepting = listener.accept();
             tokio::select! {
-                accepted = listener.accept() => self.spawn(accepted?, hub.clone(), &mut tasks),
-                Some(result) = tasks.join_next(), if !idle => result.map_err(io::Error::other)?,
+                new = accepting => self.spawn(new?, hub.clone(), &mut tasks),
+                Some(done) = tasks.join_next() => done.map_err(io::Error::other)?,
             }
         }
     }

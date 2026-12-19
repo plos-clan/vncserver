@@ -9,7 +9,7 @@ pub(super) use scroll::CopyRect;
 use scroll::ScrollSearch;
 
 use super::protocol::FrameUpdate;
-use crate::encoding::{Fidelity, Image};
+use crate::encoding::{Fidelity, Image, Rgba};
 use crate::rect::Rect;
 
 #[derive(Clone, Copy, Default)]
@@ -110,7 +110,7 @@ impl Delta {
     pub fn remember<'a>(
         &mut self,
         region: Rect,
-        rows: impl Iterator<Item = &'a [u8]>,
+        rows: impl Iterator<Item = &'a [Rgba]>,
         source: Source,
     ) {
         let flag = match source {
@@ -121,8 +121,7 @@ impl Delta {
             Source::Video => ReferencePixel::KNOWN | ReferencePixel::VIDEO,
         };
         for (row, previous) in rows.zip(self.rows(region)) {
-            let source = row.as_chunks::<4>().0;
-            for (&pixel, old) in source.iter().zip(previous) {
+            for (&pixel, old) in row.iter().zip(previous) {
                 let rgb = u32::from_le_bytes(pixel) & 0x00ff_ffff;
                 *old = ReferencePixel(rgb | flag);
             }
@@ -144,27 +143,31 @@ pub(super) struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    pub fn detect(&self, changes: &mut Changes) -> Option<Rect> {
+    pub fn detect(&self, changes: &mut Changes, refresh: Option<Rect>) -> Option<Rect> {
         changes.original.clear();
         changes.copies.clear();
         changes.patches.clear();
         let local = Rect::new(0, 0, self.region.width, self.region.height);
+        if refresh.and_then(|area| area.intersect(self.region)) == Some(self.region) {
+            changes.original.push(local);
+            return Some(self.region);
+        }
         self.changed(self.region, local, &mut changes.original);
         let bounds = changes.original.iter().copied().reduce(Rect::union)?;
         Some(bounds.translated(self.region))
     }
 
-    pub fn translate(&self, changes: &mut Changes, bounds: Rect, deadline: Instant) -> bool {
+    pub fn scroll(&self, changes: &mut Changes, bounds: Rect, deadline: Instant) -> bool {
         let bytes = FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
         let cost = &self.delta.cost;
-        if cost.merge(bounds.area(), bytes) {
+        if cost.merge(bounds.area(), bytes) || Instant::now() >= deadline {
             return false;
         }
         let scroll = self.search(bounds).find();
         let vertical = scroll
             .as_ref()
             .is_some_and(|(c, _)| c.source.y != c.target.y);
-        if !vertical && changes.original.len() > 1 {
+        if !vertical && changes.original.len() > 1 && Instant::now() < deadline {
             self.bands(changes, bounds, deadline);
         }
         if changes.copies.is_empty() {
@@ -197,7 +200,7 @@ impl Scan<'_> {
         let start = usize::from(crop.y) * pitch + usize::from(crop.x);
         ScrollSearch {
             region: bounds,
-            current: &self.image.data.as_chunks::<4>().0[start..],
+            current: &self.image.pixels[start..],
             pitch,
             reference: &self.delta.pixels[offset..],
             stride,
@@ -227,8 +230,7 @@ impl Scan<'_> {
         for (y, row) in self.image.rows(crop).enumerate() {
             let offset = start + y * stride;
             let previous = &self.delta.pixels[offset..offset + width];
-            let current = row.as_chunks::<4>().0;
-            let mut differs = current
+            let mut differs = row
                 .iter()
                 .zip(previous)
                 .map(|(&pixel, old)| !old.matches(pixel));

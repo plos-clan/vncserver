@@ -1,7 +1,8 @@
 use std::time::Instant;
 
-use wayland_client::delegate_noop;
+use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
+use wayland_client::{QueueHandle, delegate_noop};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
@@ -42,7 +43,13 @@ pub struct Pointer {
 impl Pointer {
     const WHEEL: u8 = 0b0111_1000;
 
-    pub fn new(pointer: ZwlrVirtualPointerV1) -> Self {
+    pub fn for_output(
+        manager: &PointerManager,
+        output: &WlOutput,
+        queue: &QueueHandle<Capture>,
+    ) -> Self {
+        let output = Some(output);
+        let pointer = manager.create_virtual_pointer_with_output(None, output, queue, ());
         Self {
             pointer,
             last: None,

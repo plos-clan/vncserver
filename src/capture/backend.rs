@@ -83,7 +83,8 @@ impl Backend {
             Self::Wlr(manager) => return Session::Wlr(WlrSession::new(manager.clone())),
         };
         let source = sources.create_source(output, queue, ());
-        let proxy = manager.create_session(&source, ExtCaptureOptions::PaintCursors, queue, ());
+        let options = ExtCaptureOptions::PaintCursors;
+        let proxy = manager.create_session(&source, options, queue, ());
         source.destroy();
         let session = ExtSession {
             proxy,
@@ -103,7 +104,9 @@ impl ExtSession {
         shm: &WlShm,
         queue: &QueueHandle<Capture>,
     ) {
-        let Some(layout) = self.layout else { return };
+        let (None, Some(layout)) = (&self.frame, self.layout) else {
+            return;
+        };
         let buffer = ShmBuffer::prepare(buffer, layout, shm, queue);
         let frame = self.proxy.create_frame(queue, ());
         frame.attach_buffer(&buffer.proxy);
@@ -165,11 +168,12 @@ impl Drop for WlrSession {
 impl ActiveOutput {
     pub fn request(&mut self, shm: &WlShm, queue: &QueueHandle<Capture>) {
         match &mut self.session {
-            Session::Ext(ext) if ext.frame.is_none() => ext.request(&mut self.buffer, shm, queue),
+            Session::Ext(ext) => ext.request(&mut self.buffer, shm, queue),
             Session::Wlr(wlr) if wlr.frame.is_none() => {
                 wlr.offer = None;
                 wlr.inverted = false;
-                wlr.frame = Some(wlr.manager.capture_output(1, &self.output.proxy, queue, ()));
+                let frame = wlr.manager.capture_output(1, &self.output.proxy, queue, ());
+                wlr.frame = Some(frame);
             }
             _ => {}
         }
@@ -191,8 +195,10 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for Capture {
         _: &QueueHandle<Self>,
     ) {
         use ext_image_copy_capture_session_v1::Event;
-        let Some(Session::Ext(ext)) = capture.active.as_mut().map(|active| &mut active.session)
-        else {
+        let Some(active) = &mut capture.active else {
+            return;
+        };
+        let Session::Ext(ext) = &mut active.session else {
             return;
         };
         if *proxy != ext.proxy {

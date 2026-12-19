@@ -1,8 +1,9 @@
-use std::io;
+use std::io::{self, Result};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tokio::sync::{Notify, Semaphore};
+use tokio::time::sleep_until;
 
 use super::Renderer;
 use crate::encoding::{PixelFormat, Selection};
@@ -53,17 +54,23 @@ impl Pending {
         }
     }
 
-    fn subscribe(&mut self, enabled: bool, region: Rect) -> io::Result<()> {
+    fn subscribe(
+        &mut self,
+        enabled: bool,
+        region: Rect,
+        start: impl FnOnce(),
+    ) -> Result<Option<ServerReply>> {
         if matches!(self.continuous, Continuous::Unsupported) {
             let kind = io::ErrorKind::InvalidData;
             return Err(io::Error::new(kind, "continuous updates not negotiated"));
         }
-        self.continuous = if enabled {
-            Continuous::Active(region)
-        } else {
-            Continuous::Paused
-        };
-        Ok(())
+        if !enabled {
+            self.continuous = Continuous::Paused;
+            return Ok(Some(ServerReply::End));
+        }
+        self.continuous = Continuous::Active(region);
+        start();
+        Ok(None)
     }
 
     fn select(
@@ -73,7 +80,8 @@ impl Pending {
     ) -> Option<ServerReply> {
         let probe = caps.fence && !self.fence_announced;
         self.fence_announced |= caps.fence;
-        let continuous = caps.continuous && matches!(self.continuous, Continuous::Unsupported);
+        let first = matches!(self.continuous, Continuous::Unsupported);
+        let continuous = caps.continuous && first;
         if !caps.continuous {
             self.continuous = Continuous::Unsupported;
         } else if continuous {
@@ -136,6 +144,13 @@ impl Rendering {
         self.damage.interact(focus, horizon);
     }
 
+    pub fn receipt(&self, sequence: u64, loss: u8) {
+        let wake = self.media.lock().unwrap().receipt(sequence, loss);
+        if wake {
+            self.credit.notify_one();
+        }
+    }
+
     pub fn acknowledge(&self, end: u64, transport: impl FnOnce() -> Transport) {
         let confirmed = self.delivery.lock().unwrap().acknowledge(end, transport);
         if confirmed {
@@ -148,37 +163,35 @@ impl Rendering {
         command: DisplayCommand,
         offer: Option<[u8; datagram::OFFER_BYTES]>,
         transport: impl FnOnce() -> Transport,
-    ) -> io::Result<Option<ServerReply>> {
+    ) -> Result<Option<ServerReply>> {
         let mut pending = self.pending.lock().expect("client control");
-        let mut reply = None;
-        match command {
-            DisplayCommand::SetPixelFormat(format) => {
+        use DisplayCommand::*;
+        let reply = match command {
+            SetPixelFormat(format) => {
                 pending.format = Some(format);
+                None
             }
-            DisplayCommand::SetEncodings(encodings) => {
+            SetEncodings(encodings) => {
                 self.damage.cancel_feedback();
-                reply = pending.select(encodings, offer);
+                pending.select(encodings, offer)
             }
-            DisplayCommand::UpdateRequest {
+            UpdateRequest {
                 incremental,
                 region,
             } => {
                 pending.request(region, incremental);
                 let direct = !matches!(pending.continuous, Continuous::Active(_));
-                pending.direct = direct
-                    .then(transport)
-                    .and_then(|sample| Budget::on_demand(sample, incremental));
+                let sample = direct.then(transport);
+                pending.direct = sample.and_then(|s| Budget::on_demand(s, incremental));
+                None
             }
-            DisplayCommand::ContinuousUpdates { enabled, region } => {
-                pending.subscribe(enabled, region)?;
-                if enabled {
-                    self.delivery.lock().unwrap().subscribe(transport);
-                } else {
-                    reply = Some(ServerReply::End);
-                }
+            ContinuousUpdates { enabled, region } => {
+                let start = || self.delivery.lock().unwrap().subscribe(transport);
+                let reply = pending.subscribe(enabled, region, start)?;
                 self.damage.cancel_feedback();
+                reply
             }
-        }
+        };
         drop(pending);
         self.damage.wake.notify_one();
         Ok(reply)
@@ -187,9 +200,11 @@ impl Rendering {
     fn schedule(&self, renderer: &Renderer) -> Schedule {
         let pending = self.pending.lock().unwrap();
         let delivery = self.delivery.lock().unwrap();
-        let interested = match pending.continuous {
-            Continuous::Active(_) if pending.refresh.is_none() => delivery.budget().is_some(),
-            _ => pending.request.is_some(),
+        let streaming = matches!(pending.continuous, Continuous::Active(_));
+        let interested = if streaming && pending.refresh.is_none() {
+            delivery.budget().is_some()
+        } else {
+            pending.request.is_some()
         };
         let media = self.media.lock().unwrap();
         let route = media.route(
@@ -223,26 +238,26 @@ impl Rendering {
             tokio::select! {
                 () = self.damage.wake.notified() => return,
                 () = self.credit.notified() => return,
-                () = tokio::time::sleep_until(due.into()) => {}
+                () = sleep_until(due.into()) => {}
             }
         }
         let schedule = self.schedule(renderer);
-        let timer = schedule.deadline.unwrap_or_else(Instant::now);
+        let deadline = schedule.deadline;
+        let timer = sleep_until(deadline.unwrap_or_else(Instant::now).into());
         tokio::select! {
             () = self.damage.wake.notified() => {}
             () = self.credit.notified() => {}
             () = self.damage.notify.notified(), if schedule.damage => {}
-            () = tokio::time::sleep_until(timer.into()), if schedule.deadline.is_some() => {}
+            () = timer, if deadline.is_some() => {}
         }
     }
 
-    pub async fn run(self: &Arc<Self>, mut renderer: Box<Renderer>) -> io::Result<Box<Renderer>> {
+    pub async fn run(self: Arc<Self>, mut job: Box<Renderer>) -> Result<Box<Renderer>> {
         let permit = self.workers.clone().acquire_owned().await.unwrap();
-        let source = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            renderer.advance(&source)?;
-            Ok(renderer)
+            job.advance(&self)?;
+            Ok(job)
         })
         .await
         .map_err(io::Error::other)?
@@ -258,9 +273,9 @@ pub(super) struct UpdatePlan {
 }
 
 impl Renderer {
-    pub(super) fn snapshot(&mut self, source: &Rendering) -> io::Result<()> {
+    pub(super) fn snapshot(&mut self, source: &Rendering) -> Result<()> {
         let frame = source.framebuffer.blocking_read();
-        let Some(plan) = self.take_plan(source, frame.bounds)? else {
+        let Some(plan) = self.plan(source, frame.bounds)? else {
             return Ok(());
         };
         if plan.datagram.is_none() {
@@ -286,7 +301,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn take_plan(&mut self, source: &Rendering, bounds: Rect) -> io::Result<Option<UpdatePlan>> {
+    fn plan(&mut self, source: &Rendering, bounds: Rect) -> Result<Option<UpdatePlan>> {
         let mut pending = source.pending.lock().expect("client control");
         self.configure(&mut pending, &source.damage);
         let Some(region) = pending.viewport() else {

@@ -301,7 +301,8 @@ impl UinputDevice {
         }
         unsafe { ioctl(&file, Setter::<UI_DEV_SETUP, _>::new(setup)) }
             .expect("configure uinput keyboard");
-        unsafe { ioctl(&file, NoArg::<UI_DEV_CREATE>::new()) }.expect("create uinput keyboard");
+        let created = unsafe { ioctl(&file, NoArg::<UI_DEV_CREATE>::new()) };
+        created.expect("create uinput keyboard");
 
         Self {
             file,
@@ -328,8 +329,8 @@ impl UinputDevice {
 
         self.events.push(sync);
         let events = self.events.as_slice();
-        let bytes =
-            unsafe { slice::from_raw_parts(events.as_ptr().cast::<u8>(), size_of_val(events)) };
+        let length = size_of_val(events);
+        let bytes = unsafe { slice::from_raw_parts(events.as_ptr().cast(), length) };
         self.file.write_all(bytes).expect("write uinput key frame");
         self.events.clear();
     }

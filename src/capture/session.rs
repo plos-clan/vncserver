@@ -7,10 +7,8 @@ use vncserver::server::Framebuffer;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
-use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1 as data_control;
 
 use super::backend::{Backend, Session};
 use super::buffer::ShmBuffer;
@@ -67,7 +65,9 @@ impl ActiveOutput {
         queue: &QueueHandle<Capture>,
     ) {
         let event = match (input, &mut self.pointer) {
-            (PointerInput::Disconnect(id), Some(pointer)) => return pointer.disconnect(id),
+            (PointerInput::Disconnect(id), Some(pointer)) => {
+                return pointer.disconnect(id);
+            }
             (PointerInput::Disconnect(_), None) => return,
             (PointerInput::Sample(event), _) => event,
         };
@@ -75,11 +75,10 @@ impl ActiveOutput {
         if buffer.orientation.is_none() {
             return;
         }
-        let pointer = self.pointer.get_or_insert_with(|| {
-            let output = Some(&self.output.proxy);
-            let proxy = manager.create_virtual_pointer_with_output(None, output, queue, ());
-            Pointer::new(proxy)
-        });
+        let output = &self.output.proxy;
+        let pointer = self
+            .pointer
+            .get_or_insert_with(|| Pointer::for_output(manager, output, queue));
         let bounds = buffer.layout.bounds;
         pointer.handle(event, [bounds.width, bounds.height]);
     }
@@ -107,7 +106,6 @@ pub struct Capture {
 
 delegate_noop!(Capture: ignore WlOutput);
 delegate_noop!(Capture: ignore WlShm);
-delegate_noop!(Capture: ignore WlSeat);
 
 impl Dispatch<WlRegistry, GlobalListContents> for Capture {
     fn event(
@@ -136,7 +134,7 @@ impl Capture {
     pub fn start() -> CaptureHandle {
         let framebuffer = Framebuffer::new(1, 1);
         let captured = framebuffer.clone();
-        let (clipboard_out_sender, clipboard_out_receiver) = mpsc::unbounded_channel::<String>();
+        let (outgoing, clipboard_updates) = mpsc::unbounded_channel();
         let (ready_sender, ready_receiver) = oneshot::channel();
 
         let (pointer_sender, pointer_receiver) = EventSender::channel();
@@ -149,14 +147,14 @@ impl Capture {
                 pointer: pointer_receiver,
                 clipboard: clipboard_receiver,
             };
-            Self::run(captured, receivers, clipboard_out_sender, ready_sender);
+            Self::run(captured, receivers, outgoing, ready_sender);
         });
 
         CaptureHandle {
             framebuffer,
             pointer: pointer_sender,
             clipboard: clipboard_sender,
-            clipboard_updates: clipboard_out_receiver,
+            clipboard_updates,
             ready: ready_receiver,
         }
     }
@@ -173,13 +171,7 @@ impl Capture {
         let qh = queue.handle();
         let shm = globals.bind(&qh, 1..=1, ()).expect("wl_shm");
         let pointers = globals.bind(&qh, 2..=2, ()).ok();
-        let clipboard = globals
-            .bind::<data_control::ExtDataControlManagerV1, _, _>(&qh, 1..=1, ())
-            .ok()
-            .and_then(|manager| {
-                let seat: WlSeat = globals.bind(&qh, 1..=9, ()).ok()?;
-                Some(Clipboard::new(manager, &seat, &qh, clipboard_sender))
-            });
+        let clipboard = Clipboard::bind(&globals, &qh, clipboard_sender);
         let mut capture = Self {
             shm,
             backend: Backend::bind(&globals, &qh),

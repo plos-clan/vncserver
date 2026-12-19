@@ -1,8 +1,6 @@
 use bytes::BytesMut;
 
-use crate::encoding::Image;
-
-type Rgba = [u8; 4];
+use crate::encoding::{Image, Rgba};
 
 pub(super) struct Gradient<'a> {
     pixels: &'a [Rgba],
@@ -12,7 +10,7 @@ pub(super) struct Gradient<'a> {
 impl<'a> Gradient<'a> {
     pub fn new(image: Image<'a>) -> Self {
         Self {
-            pixels: image.data.as_chunks::<4>().0,
+            pixels: image.pixels,
             width: usize::from(image.width),
         }
     }
@@ -24,13 +22,8 @@ impl<'a> Gradient<'a> {
         let mut count = 0;
         let mut repeated = 0;
         for index in (0..self.pixels.len()).step_by(step) {
-            let x = index % self.width;
-            let residual = self.residual(index, x);
+            let (residual, matches) = self.sample(index);
             let color = &self.pixels[index][..3];
-            let left = index.checked_sub(1).filter(|_| x != 0);
-            let above = index.checked_sub(self.width);
-            let mut neighbors = [left, above].into_iter().flatten();
-            let matches = neighbors.any(|i| self.pixels[i][..3] == *color);
             repeated += usize::from(matches);
             for (&value, residual) in color.iter().zip(residual) {
                 raw[usize::from(value)] += 1;
@@ -76,26 +69,32 @@ impl<'a> Gradient<'a> {
             let first = current[0];
             let above = previous[0];
             targets[0] = std::array::from_fn(|c| first[c].wrapping_sub(above[c]));
-            let neighbors = current.windows(2).zip(previous.windows(2));
-            for ((current, above), target) in neighbors.zip(&mut targets[1..]) {
-                *target = Self::difference(current[1], current[0], above[1], above[0]);
+            let neighbors = current.array_windows().zip(previous.array_windows());
+            let pairs = neighbors.zip(&mut targets[1..]);
+            for ((&[left, pixel], &[corner, above]), target) in pairs {
+                *target = Self::difference(pixel, left, above, corner);
             }
         }
     }
 
-    fn residual(&self, index: usize, x: usize) -> [u8; 3] {
-        let left = if x == 0 {
-            [0; 4]
-        } else {
-            self.pixels[index - 1]
-        };
+    fn sample(&self, index: usize) -> ([u8; 3], bool) {
+        let pixel = self.pixels[index];
+        let left = (!index.is_multiple_of(self.width)).then(|| self.pixels[index - 1]);
         let previous = index.checked_sub(self.width);
-        let above = previous.map_or([0; 4], |index| self.pixels[index]);
+        let above = previous.map(|i| self.pixels[i]);
         let corner = match previous {
-            Some(index) if x != 0 => self.pixels[index - 1],
+            Some(i) if left.is_some() => self.pixels[i - 1],
             _ => [0; 4],
         };
-        Self::difference(self.pixels[index], left, above, corner)
+        let mut neighbors = [left, above].into_iter().flatten();
+        let repeated = neighbors.any(|other| other[..3] == pixel[..3]);
+        let residual = Self::difference(
+            pixel,
+            left.unwrap_or_default(),
+            above.unwrap_or_default(),
+            corner,
+        );
+        (residual, repeated)
     }
 
     fn difference(pixel: Rgba, left: Rgba, above: Rgba, corner: Rgba) -> [u8; 3] {

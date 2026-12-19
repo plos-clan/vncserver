@@ -3,8 +3,9 @@ use std::io;
 use std::time::Instant;
 
 use super::{DamageQueue, FrameUpdate, Impact, Renderer, Source, UpdatePlan};
-use crate::encoding::{Batch, BatchPlan, Encoded, Fidelity, Image, Route, Surface, TileKind};
+use crate::encoding::{Batch, BatchPlan, Encoded, Fidelity, Route};
 use crate::encoding::{ENCODING_COPY_RECT, PAGE};
+use crate::encoding::{Image, Surface, TileKind};
 use crate::rect::Rect;
 use crate::server::areas::{Content, Merge};
 use crate::server::delivery::{FRAME_BUDGET, Flow};
@@ -45,10 +46,6 @@ struct Part<T> {
 }
 
 impl Part<TileKind> {
-    pub(super) fn rect(&self) -> Rect {
-        self.tile.translated(self.source.rect)
-    }
-
     fn subdivide(self, width: u16, height: u16) -> impl Iterator<Item = Self> {
         self.tile.tiles(width, height).rev().map(move |tile| Self {
             source: self.source,
@@ -66,28 +63,28 @@ impl Part<TileKind> {
     ) -> io::Result<Encoded> {
         let start = output.len();
         let room = limit - start;
-        let original = self.tile;
+        let photo = self.kind == TileKind::Original(Surface::Photo);
         for retry in [false, true] {
-            if self.kind == TileKind::Original(Surface::Photo) {
-                let Some(tile) = batch.fit(original, room, retry) else {
-                    break;
-                };
-                self.tile = tile;
-            }
-            FrameUpdate::coordinates(output, self.rect());
-            let result = batch.encode(image, self.tile, self.kind, output)?;
+            let fitted = if photo {
+                batch.fit(self.tile, room, retry)
+            } else {
+                Some(self.tile)
+            };
+            let Some(tile) = fitted else { break };
+            FrameUpdate::coordinates(output, tile.translated(self.source.rect));
+            let result = batch.encode(image, tile, self.kind, output)?;
             if matches!(result, Encoded::Written(_)) {
+                self.tile = tile;
                 return Ok(result);
             }
             output.truncate(start);
-            if self.kind != TileKind::Original(Surface::Photo) {
+            if !photo {
                 return Ok(result);
             }
             if start > 4 && room < limit / 8 {
                 break;
             }
         }
-        self.tile = original;
         Ok(Encoded::Full)
     }
 }
@@ -352,7 +349,8 @@ impl Renderer {
         let mut pixels = 0;
         let clock = Instant::now();
         let limit = plan.limit;
-        let available = u16::MAX - u16::from(self.page.is_some());
+        let paged = self.page.is_some();
+        let available = u16::MAX - u16::from(paged);
         let mut batch = self.encoder.batch(plan);
         while let Some(mut part) = draft.parts.pop() {
             if self.output.len() >= limit || sent == available {
@@ -362,21 +360,18 @@ impl Renderer {
             let image = part.source.image(&self.pixels)?;
             let original = part.tile;
             let result = part.write(image, &mut batch, &mut self.output, limit)?;
-            let fidelity = match result {
-                Encoded::Written(fidelity) => fidelity,
-                Encoded::Full if sent == 0 && self.page.is_some() => {
-                    let (width, height) = batch.partition(original)?;
-                    draft.parts.extend(part.subdivide(width, height));
-                    continue;
-                }
-                Encoded::Full => {
-                    draft.parts.push(part);
-                    break;
-                }
-                Encoded::Split(width, height) => {
-                    draft.parts.extend(part.subdivide(width, height));
-                    continue;
-                }
+            let split = match result {
+                Encoded::Split(width, height) => Some((width, height)),
+                Encoded::Full if sent == 0 && paged => Some(batch.partition(original)?),
+                _ => None,
+            };
+            if let Some((width, height)) = split {
+                draft.parts.extend(part.subdivide(width, height));
+                continue;
+            }
+            let Encoded::Written(fidelity) = result else {
+                draft.parts.push(part);
+                break;
             };
             if original != part.tile {
                 let rest = original.without(part.tile);

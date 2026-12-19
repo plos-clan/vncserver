@@ -1,4 +1,5 @@
 use std::io;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock, RwLockReadGuard};
@@ -164,9 +165,9 @@ impl DamageQueue {
         if rect.area() > limit || Instant::now() > feedback.until {
             return None;
         }
-        let uncertain =
-            |&other: &Rect| other != rect && (other.area() <= limit || !candidate.allows(other));
-        if pending.regions.iter().any(uncertain) {
+        let mut others = pending.regions.iter().copied().filter(|&r| r != rect);
+        let uncertain = |r: Rect| r.area() <= limit || !candidate.allows(r);
+        if others.any(uncertain) {
             return None;
         }
         if rect == viewport || rect.intersect(viewport) != Some(rect) {
@@ -231,9 +232,10 @@ impl DamageQueue {
             let bounds = regions.iter().copied().reduce(Rect::union).unwrap();
             let area: usize = regions.iter().map(|r| r.area()).sum();
             let dense = area >= bounds.area().div_ceil(2) || regions.len() > MAX_DAMAGE;
-            let overlap =
-                |(i, r): (usize, &Rect)| regions[..i].iter().any(|&s| r.intersect(s).is_some());
-            if dense || regions.iter().enumerate().any(overlap) {
+            let overlaps = |(i, rect): (usize, &Rect)| {
+                regions[..i].iter().any(|&r| rect.intersect(r).is_some())
+            };
+            if dense || regions.iter().enumerate().any(overlaps) {
                 regions.clear();
                 regions.push(bounds);
             }
@@ -307,7 +309,7 @@ impl BgraImage<'_> {
         })
     }
 
-    fn changed(source: &[[u8; 4]], target: &[[u8; 4]]) -> Option<std::ops::Range<usize>> {
+    fn changed(source: &[[u8; 4]], target: &[[u8; 4]]) -> Option<Range<usize>> {
         let (blocks, _) = source.as_chunks::<8>();
         let (reference, _) = target.as_chunks::<8>();
         let same = blocks.iter().zip(reference).take_while(|(bgra, rgba)| {
@@ -316,10 +318,19 @@ impl BgraImage<'_> {
         });
         let offset = same.count() * 8;
         let mut pixels = source[offset..].iter().zip(&target[offset..]);
-        let differs = |(src, dst): (&[u8; 4], &[u8; 4])| [src[2], src[1], src[0], 255] != *dst;
+        let differs = |(&[b, g, r, _], &p): (&[u8; 4], &[u8; 4])| [r, g, b, 255] != p;
         let first = offset + pixels.position(differs)?;
         let length = pixels.rposition(differs).map_or(1, |offset| offset + 2);
         Some(first..first + length)
+    }
+
+    fn copy_changed(src: &[[u8; 4]], dst: &mut [[u8; 4]]) -> Option<Range<usize>> {
+        let span = Self::changed(src, dst)?;
+        let pixels = src[span.clone()].iter().zip(&mut dst[span.clone()]);
+        for (&[b, g, r, _], pixel) in pixels {
+            *pixel = [r, g, b, 255];
+        }
+        Some(span)
     }
 }
 
@@ -334,11 +345,9 @@ impl Frame {
         for (src, dst) in image.rows(region).zip(previous) {
             let pairs = src.chunks(Columns::LANES).zip(dst.chunks(Columns::LANES));
             for (active, (a, b)) in columns.occupied.iter_mut().zip(pairs) {
-                if *active || BgraImage::changed(a, &b[..a.len()]).is_none() {
-                    continue;
-                }
-                *active = true;
-                remaining -= 1;
+                let changed = !*active && BgraImage::changed(a, &b[..a.len()]).is_some();
+                *active |= changed;
+                remaining -= usize::from(changed);
             }
             if remaining == 0 {
                 break;
@@ -354,17 +363,13 @@ impl Frame {
         let mut changed: Option<Rect> = None;
         for (index, (source, dest)) in image.rows(region).zip(destination).enumerate() {
             let target = &mut dest[..source.len()];
-            let Some(span) = BgraImage::changed(source, target) else {
-                if self.changes.len() < MAX_DAMAGE {
-                    self.changes.extend(changed.take());
-                }
-                continue;
-            };
-            let left = region.x + span.start as u16;
-            let line = Rect::new(left, region.y + index as u16, span.len() as u16, 1);
-            changed = Some(changed.map_or(line, |rect| rect.union(line)));
-            for (src, dst) in source[span.clone()].iter().zip(&mut target[span]) {
-                *dst = [src[2], src[1], src[0], 255];
+            if let Some(span) = BgraImage::copy_changed(source, target) {
+                let left = region.x + span.start as u16;
+                let y = region.y + index as u16;
+                let line = Rect::new(left, y, span.len() as u16, 1);
+                changed = Some(changed.map_or(line, |rect| rect.union(line)));
+            } else if self.changes.len() < MAX_DAMAGE {
+                self.changes.extend(changed.take());
             }
         }
         self.changes.extend(changed);

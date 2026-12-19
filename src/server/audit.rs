@@ -72,19 +72,18 @@ impl Audit {
     }
 
     pub fn parameters(&self, message: &DisplayCommand) {
-        match message {
+        let encodings = match message {
             DisplayCommand::SetPixelFormat(format) => {
-                self.record("pixel_format", format_args!("value={format:?}"));
+                return self.record("pixel_format", format_args!("value={format:?}"));
             }
-            DisplayCommand::SetEncodings(encodings) => {
-                let count = encodings.count;
-                let shown = &encodings.sample;
-                let omitted = count - shown.len();
-                let fields = format_args!("count={count} values={shown:?} omitted={omitted}");
-                self.record("encodings", fields);
-            }
-            _ => {}
-        }
+            DisplayCommand::SetEncodings(encodings) => encodings,
+            _ => return,
+        };
+        let count = encodings.count;
+        let shown = &encodings.sample;
+        let omitted = count - shown.len();
+        let fields = format_args!("count={count} values={shown:?} omitted={omitted}");
+        self.record("encodings", fields);
     }
 
     pub fn close(&mut self, error: Option<&io::Error>, reason: &'static str) {

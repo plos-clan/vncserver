@@ -20,17 +20,19 @@ impl Strip<'_> {
         let margin = (width - ANCHOR) / 4;
         let step = (width / 32).max(1);
         let rows = self.pixels.chunks(self.pitch).take(height);
+        let stride = (height / ANCHOR).max(1);
+        let samples = rows.enumerate().step_by(stride).flat_map(|(y, row)| {
+            let middle = &row[margin..width - margin];
+            let windows = middle.windows(ANCHOR).enumerate().step_by(step);
+            windows.map(move |(x, pixels)| ((x + margin, y), pixels))
+        });
         let mut best = None;
         let mut score = 0;
-        for (y, row) in rows.enumerate().step_by((height / ANCHOR).max(1)) {
-            let middle = &row[margin..width - margin];
-            let samples = middle.windows(ANCHOR).enumerate().step_by(step);
-            for (x, pixels) in samples {
-                let contrast = Anchor::contrast(pixels);
-                if contrast > score {
-                    score = contrast;
-                    best = Some((x + margin, y));
-                }
+        for (position, pixels) in samples {
+            let contrast = Anchor::contrast(pixels);
+            if contrast > score {
+                score = contrast;
+                best = Some(position);
             }
         }
         best
@@ -54,17 +56,24 @@ impl Strip<'_> {
         let candidates = reference.windows(ANCHOR).enumerate();
         let aligned = self.target.y == self.source.y;
         let origin = usize::from(self.target.x - self.source.x) + x;
+        let matches = |block: &[ReferencePixel]| {
+            block
+                .iter()
+                .zip(pattern)
+                .all(|(old, &pixel)| old.matches(pixel))
+        };
         let (column, _) = candidates
             .filter(|(i, _)| !aligned || *i != origin)
-            .filter(|(_, block)| block.iter().zip(pattern).all(|(old, &p)| old.matches(p)))
+            .filter(|(_, block)| matches(block))
             .min_by_key(|(i, _)| i.abs_diff(origin))?;
         self.verify(x, column)
     }
 
     fn verify(&self, x: usize, column: usize) -> Option<CopyRect> {
         let mut left = x.min(column);
-        let mut right =
-            (usize::from(self.target.width) - x).min(usize::from(self.source.width) - column);
+        let target = usize::from(self.target.width) - x;
+        let source = usize::from(self.source.width) - column;
+        let mut right = target.min(source);
         let rows = self.pixels.chunks(self.pitch);
         let reference = self.reference.chunks(self.stride);
         for (row, old) in rows.zip(reference).take(usize::from(self.target.height)) {
@@ -103,7 +112,7 @@ impl Scan<'_> {
         let start = usize::from(crop.y) * pitch + usize::from(crop.x);
         let offset = usize::from(source.y) * stride + usize::from(source.x);
         let strip = Strip {
-            pixels: &self.image.data.as_chunks::<4>().0[start..],
+            pixels: &self.image.pixels[start..],
             reference: &self.delta.pixels[offset..],
             pitch,
             stride,
@@ -128,7 +137,7 @@ impl Scan<'_> {
         let source = |band: Rect| Rect::new(bounds.x, band.y, bounds.width, band.height);
         let sample = bands.clone().max_by_key(|band| band.area()).unwrap();
         let direction = self.strip(sample, source(sample), 0);
-        let displacement = |copy: &CopyRect| i32::from(copy.source.x) - i32::from(copy.target.x);
+        let displacement = |c: &CopyRect| i32::from(c.source.x) - i32::from(c.target.x);
         let mut shift = direction.as_ref().map_or(0, displacement);
         let reverse = shift < 0;
         let mut sequence = bands;
@@ -160,21 +169,30 @@ impl Scan<'_> {
             for gap in band.without(target) {
                 let tail = (gap.x == band.x) == reverse;
                 let neighbor = current.filter(|_| tail).map(source);
-                let extra = neighbor.and_then(|from| self.strip(gap, from, 0));
-                let Some(extra) = extra else {
-                    self.changed(gap, gap.relative_to(self.region), &mut changes.patches);
-                    continue;
-                };
-                saved += extra.target.area();
-                for rest in gap.without(extra.target) {
-                    self.changed(rest, rest.relative_to(self.region), &mut changes.patches);
-                }
-                changes.copies.push(extra);
+                let extra = self.patch_gap(gap, neighbor, &mut changes.patches);
+                saved += extra.as_ref().map_or(0, |c| c.target.area());
+                changes.copies.extend(extra);
             }
         }
         if saved <= total / 2 || changes.copies.is_empty() {
             changes.copies.clear();
             changes.patches.clear();
         }
+    }
+
+    fn patch_gap(
+        &self,
+        gap: Rect,
+        from: Option<Rect>,
+        patches: &mut Vec<Rect>,
+    ) -> Option<CopyRect> {
+        let Some(copy) = from.and_then(|source| self.strip(gap, source, 0)) else {
+            self.changed(gap, gap.relative_to(self.region), patches);
+            return None;
+        };
+        for rest in gap.without(copy.target) {
+            self.changed(rest, rest.relative_to(self.region), patches);
+        }
+        Some(copy)
     }
 }

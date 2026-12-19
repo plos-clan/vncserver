@@ -115,19 +115,24 @@ impl Renderer {
                 video.invalidate(refresh);
             }
         }
-        if let Some(video) = &mut self.encoder.video {
-            let cutoff = Instant::now() - CONTINUITY;
-            video.restore(cutoff, plan.viewport, |rect| {
-                if damage.supersedes(rect) {
-                    return false;
-                }
-                if self.delta.restore_detail(rect) {
-                    damage.add(rect);
-                }
-                true
-            });
-        }
+        self.restore_detail(plan.viewport, damage);
         damage.snapshot(plan.viewport, &mut self.regions)
+    }
+
+    fn restore_detail(&mut self, viewport: Rect, damage: &DamageQueue) {
+        let Some(video) = &mut self.encoder.video else {
+            return;
+        };
+        let cutoff = Instant::now() - CONTINUITY;
+        video.restore(cutoff, viewport, |rect| {
+            if damage.supersedes(rect) {
+                return false;
+            }
+            if self.delta.restore_detail(rect) {
+                damage.add(rect);
+            }
+            true
+        });
     }
 
     fn prepare_frame(
@@ -195,7 +200,8 @@ impl Renderer {
         plan: &UpdatePlan,
         capture: Capture,
     ) -> io::Result<Option<(Region, Rect)>> {
-        let live = matches!(capture, Capture::Fresh | Capture::Scroll) && plan.refresh.is_none();
+        let fresh = matches!(capture, Capture::Fresh | Capture::Scroll);
+        let live = fresh && plan.refresh.is_none();
         let copy = live && self.encoder.copy_rect && self.encoder.independent();
         let limit = match capture {
             Capture::Feedback => self.encoder.refresh_limit(),
@@ -213,7 +219,7 @@ impl Renderer {
                 image: source.image(&self.pixels)?,
                 region: rect,
             };
-            let Some(bounds) = scan.detect(&mut self.changes) else {
+            let Some(bounds) = scan.detect(&mut self.changes, plan.refresh) else {
                 continue;
             };
             let moving = live && self.motion.observe(bounds);
@@ -221,8 +227,7 @@ impl Renderer {
             if self.regions.len() == 1 && animate && self.encoder.video.is_some() {
                 animation = Some((source, bounds));
             }
-            let attempt = copy && Instant::now() < deadline;
-            let translated = attempt && scan.translate(&mut self.changes, bounds, deadline);
+            let translated = copy && scan.scroll(&mut self.changes, bounds, deadline);
             if !translated || animation.is_some() {
                 scan.merge(&mut self.changes.original);
             }

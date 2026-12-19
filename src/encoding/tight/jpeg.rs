@@ -4,10 +4,10 @@ use std::time::Instant;
 use bytes::{BufMut, BytesMut};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
-use super::Image;
+use crate::encoding::Image;
 use crate::rect::Rect;
 
-pub(super) struct JpegSettings {
+pub(in crate::encoding) struct JpegSettings {
     pub quality: u8,
     pub bytes_per_second: Option<f64>,
 }
@@ -31,7 +31,7 @@ impl JpegSettings {
 }
 
 #[derive(Default)]
-pub(super) struct Entropy {
+pub(in crate::encoding) struct Entropy {
     seconds_per_pixel: f64,
     bytes_per_pixel: f64,
 }
@@ -67,15 +67,16 @@ impl Entropy {
         settings: &JpegSettings,
         output: &mut BytesMut,
     ) -> io::Result<()> {
-        let pixels = (image.data.len() / 4) as f64;
+        let pixels = image.pixels.len() as f64;
         let optimized = self.optimize(pixels, settings.bytes_per_second);
         let start = output.len();
         let clock = Instant::now();
         let mut encoder = Encoder::new(output.writer(), settings.quality);
         encoder.set_sampling_factor(SamplingFactor::R_4_2_2);
         encoder.set_optimized_huffman_tables(optimized);
+        let rgba = image.pixels.as_flattened();
         encoder
-            .encode(image.data, image.width, image.height, ColorType::Rgba)
+            .encode(rgba, image.width, image.height, ColorType::Rgba)
             .map_err(io::Error::other)?;
         let time = clock.elapsed().as_secs_f64();
         let elapsed = if optimized {

@@ -3,7 +3,7 @@ use crate::encoding::{PixelFormat, Selection};
 use crate::rect::Rect;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use smallvec::SmallVec;
-use std::io::{self, ErrorKind::InvalidData};
+use std::io::{self, Error, ErrorKind::InvalidData};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
@@ -45,26 +45,26 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    fn read(mut bytes: &[u8]) -> Self {
+    fn read(bytes: &[u8]) -> Self {
+        let ids = bytes.as_chunks::<4>().0;
         let mut caps = Self {
-            count: bytes.len() / 4,
+            count: ids.len(),
             ..Self::default()
         };
-        let ids = (0..caps.count).map(|_| bytes.get_i32());
-        caps.pixels = ids
-            .inspect(|&id| {
-                if caps.sample.len() < 64 {
-                    caps.sample.push(id);
-                }
-                match id {
-                    ENCODING_FENCE => caps.fence = true,
-                    ENCODING_CONTINUOUS_UPDATES => caps.continuous = true,
-                    ENCODING_DESKTOP_SIZE => caps.resize = true,
-                    datagram::ENCODING => caps.media = true,
-                    _ => {}
-                }
-            })
-            .collect();
+        let encodings = ids.iter().copied().map(i32::from_be_bytes);
+        let offered = encodings.inspect(|&id| {
+            if caps.sample.len() < 64 {
+                caps.sample.push(id);
+            }
+            match id {
+                ENCODING_FENCE => caps.fence = true,
+                ENCODING_CONTINUOUS_UPDATES => caps.continuous = true,
+                ENCODING_DESKTOP_SIZE => caps.resize = true,
+                datagram::ENCODING => caps.media = true,
+                _ => {}
+            }
+        });
+        caps.pixels = offered.collect();
         caps.continuous &= caps.fence;
         caps
     }
@@ -101,7 +101,7 @@ pub enum ClientMessage {
     Key { down: bool, key: u32 },
     Pointer { buttons: u8, x: u16, y: u16 },
     CutText(String),
-    FenceRequest { reply: Bytes },
+    FenceRequest(Bytes),
     FenceResponse(Option<u64>),
 }
 
@@ -135,11 +135,11 @@ impl ClientMessage {
             4 => 8,
             5 => 6,
             248 if input.len() < 9 => return Ok(None),
-            248 if input[8] > 64 => return Err(io::Error::new(InvalidData, "fence payload")),
+            248 if input[8] > 64 => return Err(Error::new(InvalidData, "fence payload")),
             248 => 9 + usize::from(input[8]),
             6 if input.len() < 8 => return Ok(None),
             6 => Self::clipboard_size(&input[4..8])?,
-            _ => return Err(io::Error::new(InvalidData, "unknown client message")),
+            _ => return Err(Error::new(InvalidData, "unknown client message")),
         };
         if input.len() < size {
             return Ok(None);
@@ -148,7 +148,7 @@ impl ClientMessage {
             let mut packet = input.split_to(size);
             packet[4..8].fill(0);
             let reply = packet.freeze();
-            return Ok(Some(Self::FenceRequest { reply }));
+            return Ok(Some(Self::FenceRequest(reply)));
         }
         let decoded = Self::parse(kind, &input[1..size])?;
         input.advance(size);
@@ -158,7 +158,7 @@ impl ClientMessage {
     fn clipboard_size(mut header: &[u8]) -> io::Result<usize> {
         let length = header.get_u32() as usize;
         if length > CLIPBOARD_BYTES {
-            return Err(io::Error::new(InvalidData, "clipboard too large"));
+            return Err(Error::new(InvalidData, "clipboard too large"));
         }
         Ok(length + 8)
     }
@@ -198,7 +198,7 @@ impl ClientMessage {
             6 => {
                 message.advance(7);
                 let utf8 = String::from_utf8(message.to_vec());
-                let text = utf8.map_err(|err| io::Error::new(InvalidData, err))?;
+                let text = utf8.map_err(|err| Error::new(InvalidData, err))?;
                 Self::CutText(text)
             }
             248 => {
@@ -215,6 +215,7 @@ pub(crate) struct FrameUpdate;
 
 impl FrameUpdate {
     pub const RECTANGLE_HEADER_BYTES: usize = 12;
+    pub const MIN_BYTES: usize = 4 + Self::RECTANGLE_HEADER_BYTES + 4;
 
     pub fn header(output: &mut BytesMut, count: u16) {
         output.put_u16(0);
