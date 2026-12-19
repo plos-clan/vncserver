@@ -1,18 +1,47 @@
 use super::ReferencePixel;
 use crate::rect::Rect;
+use crate::server::areas::Columns;
 
-const ANCHOR: usize = 8;
+pub(super) const ANCHOR: usize = 8;
 const GRID: usize = 16;
 
-#[derive(Clone, Copy)]
 pub(in crate::server) struct CopyRect {
     pub source: Rect,
     pub target: Rect,
     pub video: bool,
 }
 
+#[derive(Default)]
+struct Errors {
+    changed: usize,
+    residual: usize,
+    flags: u32,
+}
+
+impl Errors {
+    fn compare(
+        &mut self,
+        current: &[[u8; 4]],
+        source: &[ReferencePixel],
+        old: &[ReferencePixel],
+    ) -> bool {
+        let mut residual = 0;
+        let mut changed = 0;
+        let mut flags = 0;
+        for ((&pixel, src), dst) in current.iter().zip(source).zip(old) {
+            residual += usize::from(!src.matches(pixel));
+            changed += usize::from(!dst.matches(pixel));
+            flags |= src.0;
+        }
+        self.residual += residual;
+        self.changed += changed;
+        self.flags |= flags;
+        residual != 0
+    }
+}
+
 #[derive(Clone, Copy)]
-struct Anchor {
+pub(super) struct Anchor {
     score: u16,
     x: usize,
     y: usize,
@@ -20,7 +49,7 @@ struct Anchor {
 }
 
 impl Anchor {
-    fn contrast(pixels: &[[u8; 4]]) -> u16 {
+    pub(super) fn contrast(pixels: &[[u8; 4]]) -> u16 {
         let mut score = 0;
         for &[a, next] in pixels.array_windows::<2>() {
             let [r, g, b, _] = a;
@@ -51,7 +80,7 @@ pub(super) struct ScrollSearch<'a> {
 }
 
 impl ScrollSearch<'_> {
-    pub fn find(&self) -> Option<(CopyRect, bool)> {
+    pub fn find(&self) -> Option<(CopyRect, Columns)> {
         let width = usize::from(self.region.width);
         let height = usize::from(self.region.height);
         let span = width.checked_sub(ANCHOR)?;
@@ -97,7 +126,7 @@ impl ScrollSearch<'_> {
         span / 4 + (band * GRID + within) * middle / (GRID * GRID)
     }
 
-    fn best_copy(&self, anchors: &mut [Option<Anchor>]) -> Option<(CopyRect, bool)> {
+    fn best_copy(&self, anchors: &mut [Option<Anchor>]) -> Option<(CopyRect, Columns)> {
         anchors.sort_unstable_by_key(|a| std::cmp::Reverse(a.as_ref().map(|a| a.score)));
         let width = usize::from(self.region.width) - ANCHOR + 1;
         let height = usize::from(self.region.height);
@@ -156,7 +185,7 @@ impl ScrollSearch<'_> {
         error
     }
 
-    fn verify(&self, anchor: &Anchor, [x, y]: [usize; 2]) -> Option<(CopyRect, bool)> {
+    fn verify(&self, anchor: &Anchor, [x, y]: [usize; 2]) -> Option<(CopyRect, Columns)> {
         let dx = x.abs_diff(anchor.x) as u16;
         let dy = y.abs_diff(anchor.y) as u16;
         let width = self.region.width - dx;
@@ -177,33 +206,32 @@ impl ScrollSearch<'_> {
                 height,
             )
         };
-        let mut changed = 0;
-        let mut residual = 0;
-        let mut video = false;
+        let width = usize::from(width);
+        let mut columns = Columns::new(width);
+        let mut errors = Errors::default();
         for row in 0..usize::from(height) {
             let from = (sy + row) * self.stride + sx;
             let to = (ty + row) * self.stride + tx;
             let start = (ty + row) * self.pitch + tx;
-            let pixels = &self.current[start..start + usize::from(width)];
-            let source = &self.reference[from..from + pixels.len()];
-            let old = &self.reference[to..to + pixels.len()];
-            for ((&pixel, src), dst) in pixels.iter().zip(source).zip(old) {
-                residual += usize::from(!src.matches(pixel));
-                changed += usize::from(!dst.matches(pixel));
-                video |= src.0 & ReferencePixel::VIDEO != 0;
+            let pixels = self.current[start..start + width].chunks(Columns::LANES);
+            let source = self.reference[from..from + width].chunks(Columns::LANES);
+            let old = self.reference[to..to + width].chunks(Columns::LANES);
+            let blocks = pixels.zip(source).zip(old);
+            for (mark, ((current, src), dst)) in columns.occupied.iter_mut().zip(blocks) {
+                *mark |= errors.compare(current, src, dst);
             }
-            if residual > overlap / 8 {
+            if errors.residual > overlap / 8 {
                 return None;
             }
         }
-        if changed <= residual * 2 {
+        if errors.changed <= errors.residual * 2 {
             return None;
         }
         let copy = CopyRect {
             source: position(sx, sy),
             target: position(tx, ty),
-            video,
+            video: errors.flags & ReferencePixel::VIDEO != 0,
         };
-        Some((copy, residual != 0))
+        Some((copy, columns))
     }
 }

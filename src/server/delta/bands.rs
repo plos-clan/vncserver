@@ -1,0 +1,180 @@
+use std::time::Instant;
+
+use super::scroll::{ANCHOR, Anchor};
+use super::{Changes, CopyRect, ReferencePixel, Scan};
+use crate::rect::Rect;
+
+struct Strip<'a> {
+    pixels: &'a [[u8; 4]],
+    reference: &'a [ReferencePixel],
+    pitch: usize,
+    stride: usize,
+    source: Rect,
+    target: Rect,
+}
+
+impl Strip<'_> {
+    fn anchor(&self) -> Option<(usize, usize)> {
+        let width = usize::from(self.target.width);
+        let height = usize::from(self.target.height);
+        let margin = (width - ANCHOR) / 4;
+        let step = (width / 32).max(1);
+        let rows = self.pixels.chunks(self.pitch).take(height);
+        let mut best = None;
+        let mut score = 0;
+        for (y, row) in rows.enumerate().step_by((height / ANCHOR).max(1)) {
+            let middle = &row[margin..width - margin];
+            let samples = middle.windows(ANCHOR).enumerate().step_by(step);
+            for (x, pixels) in samples {
+                let contrast = Anchor::contrast(pixels);
+                if contrast > score {
+                    score = contrast;
+                    best = Some((x + margin, y));
+                }
+            }
+        }
+        best
+    }
+
+    fn find(&self, shift: i32) -> Option<CopyRect> {
+        let center = (usize::from(self.target.width) - ANCHOR) / 2;
+        let from = i32::from(self.target.x - self.source.x) + center as i32 + shift;
+        let last = i32::from(self.source.width) - ANCHOR as i32;
+        if shift != 0 && (0..=last).contains(&from) {
+            let predicted = self.verify(center, from as usize);
+            if predicted.is_some() {
+                return predicted;
+            }
+        }
+        let (x, y) = self.anchor()?;
+        let start = y * self.pitch + x;
+        let pattern = &self.pixels[start..start + ANCHOR];
+        let row = y * self.stride;
+        let reference = &self.reference[row..row + usize::from(self.source.width)];
+        let candidates = reference.windows(ANCHOR).enumerate();
+        let aligned = self.target.y == self.source.y;
+        let origin = usize::from(self.target.x - self.source.x) + x;
+        let (column, _) = candidates
+            .filter(|(i, _)| !aligned || *i != origin)
+            .filter(|(_, block)| block.iter().zip(pattern).all(|(old, &p)| old.matches(p)))
+            .min_by_key(|(i, _)| i.abs_diff(origin))?;
+        self.verify(x, column)
+    }
+
+    fn verify(&self, x: usize, column: usize) -> Option<CopyRect> {
+        let mut left = x.min(column);
+        let mut right =
+            (usize::from(self.target.width) - x).min(usize::from(self.source.width) - column);
+        let rows = self.pixels.chunks(self.pitch);
+        let reference = self.reference.chunks(self.stride);
+        for (row, old) in rows.zip(reference).take(usize::from(self.target.height)) {
+            let pixels = &row[x - left..x + right];
+            let source = &old[column - left..column + right];
+            let equal = |(p, r): &(&[u8; 4], &ReferencePixel)| {
+                r.0 & ReferencePixel::VIDEO == 0 && r.matches(**p)
+            };
+            let pairs = pixels.iter().zip(source);
+            right = pairs.clone().skip(left).take_while(equal).count();
+            if right < ANCHOR {
+                return None;
+            }
+            left = pairs.take(left).rev().take_while(equal).count();
+        }
+        let width = (left + right) as u16;
+        let height = self.target.height;
+        let from = self.source.x + (column - left) as u16;
+        let to = self.target.x + (x - left) as u16;
+        Some(CopyRect {
+            source: Rect::new(from, self.source.y, width, height),
+            target: Rect::new(to, self.target.y, width, height),
+            video: false,
+        })
+    }
+}
+
+impl Scan<'_> {
+    fn strip(&self, target: Rect, source: Rect, shift: i32) -> Option<CopyRect> {
+        if source.height < target.height || usize::from(target.width) < ANCHOR {
+            return None;
+        }
+        let crop = target.relative_to(self.region);
+        let pitch = usize::from(self.region.width);
+        let stride = usize::from(self.delta.bounds.width);
+        let start = usize::from(crop.y) * pitch + usize::from(crop.x);
+        let offset = usize::from(source.y) * stride + usize::from(source.x);
+        let strip = Strip {
+            pixels: &self.image.data.as_chunks::<4>().0[start..],
+            reference: &self.delta.pixels[offset..],
+            pitch,
+            stride,
+            source,
+            target,
+        };
+        strip.find(shift)
+    }
+
+    pub(super) fn bands(&self, changes: &mut Changes, bounds: Rect, deadline: Instant) {
+        let continuous = |a: &Rect, b: &Rect| a.bottom() == u32::from(b.y);
+        let bands = changes.original.chunk_by(continuous).map(|rows| {
+            let band = rows.iter().copied().reduce(Rect::union).unwrap();
+            band.translated(self.region)
+        });
+        let Some(first) = bands.clone().next() else {
+            return;
+        };
+        if first.height == bounds.height {
+            return;
+        }
+        let source = |band: Rect| Rect::new(bounds.x, band.y, bounds.width, band.height);
+        let sample = bands.clone().max_by_key(|band| band.area()).unwrap();
+        let direction = self.strip(sample, source(sample), 0);
+        let displacement = |copy: &CopyRect| i32::from(copy.source.x) - i32::from(copy.target.x);
+        let mut shift = direction.as_ref().map_or(0, displacement);
+        let reverse = shift < 0;
+        let mut sequence = bands;
+        let mut next = || {
+            if reverse {
+                sequence.next_back()
+            } else {
+                sequence.next()
+            }
+        };
+        let mut current = next();
+        let mut saved = 0;
+        let mut total = 0;
+        while let Some(band) = current {
+            if Instant::now() >= deadline {
+                changes.copies.clear();
+                break;
+            }
+            current = next();
+            total += band.area();
+            let Some(copy) = self.strip(band, source(band), shift) else {
+                changes.patches.push(band.relative_to(self.region));
+                continue;
+            };
+            shift = displacement(&copy);
+            let target = copy.target;
+            saved += target.area();
+            changes.copies.push(copy);
+            for gap in band.without(target) {
+                let tail = (gap.x == band.x) == reverse;
+                let neighbor = current.filter(|_| tail).map(source);
+                let extra = neighbor.and_then(|from| self.strip(gap, from, 0));
+                let Some(extra) = extra else {
+                    self.changed(gap, gap.relative_to(self.region), &mut changes.patches);
+                    continue;
+                };
+                saved += extra.target.area();
+                for rest in gap.without(extra.target) {
+                    self.changed(rest, rest.relative_to(self.region), &mut changes.patches);
+                }
+                changes.copies.push(extra);
+            }
+        }
+        if saved <= total / 2 || changes.copies.is_empty() {
+            changes.copies.clear();
+            changes.patches.clear();
+        }
+    }
+}

@@ -1,12 +1,15 @@
+mod bands;
 mod cost;
 mod scroll;
+
+use std::time::Instant;
 
 use cost::Cost;
 pub(super) use scroll::CopyRect;
 use scroll::ScrollSearch;
 
 use super::protocol::FrameUpdate;
-use crate::encoding::Image;
+use crate::encoding::{Fidelity, Image};
 use crate::rect::Rect;
 
 #[derive(Clone, Copy, Default)]
@@ -15,16 +18,17 @@ struct ReferencePixel(u32);
 impl ReferencePixel {
     const KNOWN: u32 = 1 << 24;
     const VIDEO: u32 = 1 << 25;
+    const APPROXIMATE: u32 = 1 << 26;
 
     fn matches(self, pixel: [u8; 4]) -> bool {
         let rgb = u32::from_le_bytes(pixel) & 0x00ff_ffff;
-        self.0 & !Self::VIDEO == rgb | Self::KNOWN
+        self.0 & !(Self::VIDEO | Self::APPROXIMATE) == rgb | Self::KNOWN
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Source {
-    Desktop,
+    Desktop(Fidelity),
     Video,
 }
 
@@ -32,7 +36,6 @@ pub(super) enum Source {
 pub(super) struct Delta {
     bounds: Rect,
     pixels: Vec<ReferencePixel>,
-    pub regions: Vec<Rect>,
     pub cost: Cost,
 }
 
@@ -60,7 +63,7 @@ impl Delta {
             .map(move |row| &mut row[..usize::from(rect.width)])
     }
 
-    fn apply_copy(&mut self, copy: CopyRect) {
+    pub fn apply_copy(&mut self, copy: &CopyRect) {
         let target = copy.target;
         let stride = usize::from(self.bounds.width);
         let offset = |x, y| usize::from(y) * stride + usize::from(x);
@@ -93,90 +96,137 @@ impl Delta {
         self.pixels.resize(bounds.area(), ReferencePixel::default());
     }
 
-    pub fn restore_video(&mut self, region: Rect) {
+    pub fn restore_detail(&mut self, region: Rect) -> bool {
+        let mut changed = false;
         for pixel in self.rows(region).flatten() {
-            if pixel.0 & ReferencePixel::VIDEO != 0 {
+            if pixel.0 & (ReferencePixel::VIDEO | ReferencePixel::APPROXIMATE) != 0 {
                 *pixel = ReferencePixel::default();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn remember<'a>(
+        &mut self,
+        region: Rect,
+        rows: impl Iterator<Item = &'a [u8]>,
+        source: Source,
+    ) {
+        let flag = match source {
+            Source::Desktop(Fidelity::Exact) => ReferencePixel::KNOWN,
+            Source::Desktop(Fidelity::Approximate) => {
+                ReferencePixel::KNOWN | ReferencePixel::APPROXIMATE
+            }
+            Source::Video => ReferencePixel::KNOWN | ReferencePixel::VIDEO,
+        };
+        for (row, previous) in rows.zip(self.rows(region)) {
+            let source = row.as_chunks::<4>().0;
+            for (&pixel, old) in source.iter().zip(previous) {
+                let rgb = u32::from_le_bytes(pixel) & 0x00ff_ffff;
+                *old = ReferencePixel(rgb | flag);
             }
         }
     }
+}
 
-    pub fn scan(&mut self, region: Rect, image: Image<'_>) -> Option<Rect> {
-        self.regions.clear();
-        let local = Rect::new(0, 0, region.width, region.height);
-        self.changed(region, image, local);
-        self.coalesce();
-        let mut bounds = self.regions.iter().copied().reduce(Rect::union)?;
-        bounds.x += region.x;
-        bounds.y += region.y;
-        Some(bounds)
+#[derive(Default)]
+pub(super) struct Changes {
+    pub original: Vec<Rect>,
+    pub patches: Vec<Rect>,
+    pub copies: Vec<CopyRect>,
+}
+
+pub(super) struct Scan<'a> {
+    pub delta: &'a Delta,
+    pub image: Image<'a>,
+    pub region: Rect,
+}
+
+impl Scan<'_> {
+    pub fn detect(&self, changes: &mut Changes) -> Option<Rect> {
+        changes.original.clear();
+        changes.copies.clear();
+        changes.patches.clear();
+        let local = Rect::new(0, 0, self.region.width, self.region.height);
+        self.changed(self.region, local, &mut changes.original);
+        let bounds = changes.original.iter().copied().reduce(Rect::union)?;
+        Some(bounds.translated(self.region))
     }
 
-    pub fn scroll(&mut self, region: Rect, image: Image<'_>, bounds: Rect) -> Option<CopyRect> {
-        let cost = FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
-        if self.cost.merge(bounds.area(), cost) {
-            return None;
+    pub fn translate(&self, changes: &mut Changes, bounds: Rect, deadline: Instant) -> bool {
+        let bytes = FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
+        let cost = &self.delta.cost;
+        if cost.merge(bounds.area(), bytes) {
+            return false;
         }
-        let stride = usize::from(self.bounds.width);
-        let pitch = usize::from(region.width);
+        let scroll = self.search(bounds).find();
+        let vertical = scroll
+            .as_ref()
+            .is_some_and(|(c, _)| c.source.y != c.target.y);
+        if !vertical && changes.original.len() > 1 {
+            self.bands(changes, bounds, deadline);
+        }
+        if changes.copies.is_empty() {
+            let Some((copy, columns)) = scroll else {
+                return false;
+            };
+            let crop = bounds.relative_to(self.region);
+            let target = copy.target.relative_to(self.region);
+            for source in columns.bands(copy.source) {
+                let dest = source.relative_to(copy.source).translated(target);
+                self.changed(source, dest, &mut changes.patches);
+            }
+            for band in crop.without(target) {
+                self.changed(band.translated(self.region), band, &mut changes.patches);
+            }
+            changes.copies.push(copy);
+        }
+        self.merge(&mut changes.patches);
+        let area = |items: &[Rect]| items.iter().map(|r| r.area()).sum::<usize>();
+        let saved = area(&changes.original).saturating_sub(area(&changes.patches));
+        let headers = changes.copies.len() * bytes;
+        !cost.merge(saved, headers)
+    }
+
+    fn search(&self, bounds: Rect) -> ScrollSearch<'_> {
+        let stride = usize::from(self.delta.bounds.width);
+        let pitch = usize::from(self.region.width);
+        let crop = bounds.relative_to(self.region);
         let offset = usize::from(bounds.y) * stride + usize::from(bounds.x);
-        let start = usize::from(bounds.y - region.y) * pitch + usize::from(bounds.x - region.x);
-        let search = ScrollSearch {
+        let start = usize::from(crop.y) * pitch + usize::from(crop.x);
+        ScrollSearch {
             region: bounds,
-            current: &image.data.as_chunks::<4>().0[start..],
+            current: &self.image.data.as_chunks::<4>().0[start..],
             pitch,
-            reference: &self.pixels[offset..],
+            reference: &self.delta.pixels[offset..],
             stride,
-        };
-        let (copy, repair) = search.find()?;
-        self.regions.clear();
-        let crop = bounds.relative_to(region);
-        let target = copy.target.relative_to(region);
-        if repair {
-            self.changed(copy.source, image, target);
-        }
-        for band in crop.without(target) {
-            let source = band.translated(region);
-            self.changed(source, image, band);
-        }
-        self.coalesce();
-        Some(copy)
-    }
-
-    pub fn commit(&mut self, region: Rect, image: Image<'_>, copy: Option<CopyRect>) {
-        if let Some(copy) = copy {
-            self.apply_copy(copy);
-        }
-        for i in 0..self.regions.len() {
-            let patch = self.regions[i];
-            self.remember(patch.translated(region), image.rows(patch), Source::Desktop);
         }
     }
 
-    fn coalesce(&mut self) {
-        let bands = &self.regions;
+    pub fn merge(&self, bands: &mut Vec<Rect>) {
         if bands.len() < 2 {
             return;
         }
         let bounds = bands.iter().copied().reduce(Rect::union).unwrap();
         let area: usize = bands.iter().map(|rect| rect.area()).sum();
-        let saved = bounds.area() - area;
+        let saved = bounds.area().saturating_sub(area);
         let headers = (bands.len() - 1) * FrameUpdate::RECTANGLE_HEADER_BYTES;
-        if self.cost.merge(saved, headers) {
-            self.regions.clear();
-            self.regions.push(bounds);
+        if self.delta.cost.merge(saved, headers) {
+            bands.clear();
+            bands.push(bounds);
         }
     }
 
-    fn changed(&mut self, region: Rect, image: Image<'_>, crop: Rect) {
+    fn changed(&self, region: Rect, crop: Rect, patches: &mut Vec<Rect>) {
         let width = usize::from(crop.width);
-        let stride = usize::from(self.bounds.width);
+        let stride = usize::from(self.delta.bounds.width);
         let x = usize::from(region.x);
         let y = usize::from(region.y);
         let start = y * stride + x;
-        for (y, row) in image.rows(crop).enumerate() {
+        for (y, row) in self.image.rows(crop).enumerate() {
             let offset = start + y * stride;
-            let previous = &self.pixels[offset..offset + width];
+            let previous = &self.delta.pixels[offset..offset + width];
             let current = row.as_chunks::<4>().0;
             let mut differs = current
                 .iter()
@@ -188,40 +238,25 @@ impl Delta {
             let last = differs.rposition(|changed| changed).unwrap() + 1;
             let width = (last - first) as u16;
             let row = Rect::new(crop.x + first as u16, crop.y + y as u16, width, 1);
-            self.add_row(row);
+            self.add_row(patches, row);
         }
     }
 
-    fn add_row(&mut self, row: Rect) {
-        if let Some(band) = self.regions.last().copied()
+    fn add_row(&self, patches: &mut Vec<Rect>, row: Rect) {
+        if let Some(band) = patches.last().copied()
             && band.bottom() == u32::from(row.y)
         {
             let union = band.union(row);
             let extra = union.area() - band.area() - row.area();
-            if self.cost.merge(extra, FrameUpdate::RECTANGLE_HEADER_BYTES) {
-                *self.regions.last_mut().unwrap() = union;
+            if self
+                .delta
+                .cost
+                .merge(extra, FrameUpdate::RECTANGLE_HEADER_BYTES)
+            {
+                *patches.last_mut().unwrap() = union;
                 return;
             }
         }
-        self.regions.push(row);
-    }
-
-    pub fn remember<'a>(
-        &mut self,
-        region: Rect,
-        rows: impl Iterator<Item = &'a [u8]>,
-        source: Source,
-    ) {
-        let flag = match source {
-            Source::Desktop => ReferencePixel::KNOWN,
-            Source::Video => ReferencePixel::KNOWN | ReferencePixel::VIDEO,
-        };
-        for (row, previous) in rows.zip(self.rows(region)) {
-            let source = row.as_chunks::<4>().0;
-            for (&pixel, old) in source.iter().zip(previous) {
-                let rgb = u32::from_le_bytes(pixel) & 0x00ff_ffff;
-                *old = ReferencePixel(rgb | flag);
-            }
-        }
+        patches.push(row);
     }
 }

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock, RwLockReadGuard};
 
-use super::areas::{Areas, MAX_DAMAGE, Merge};
+use super::areas::{Areas, Columns, MAX_DAMAGE, Merge};
 use super::motion::CONTINUITY;
 use crate::rect::Rect;
 
@@ -15,71 +15,63 @@ pub(super) enum Interaction {
 }
 
 struct Feedback {
-    focus: Interaction,
+    focus: Option<[u16; 2]>,
     until: Instant,
-    candidates: Areas,
+    candidate: Option<Island>,
+}
+
+#[derive(Clone, Copy)]
+struct Publication<'a> {
+    changes: &'a [Rect],
+    previous: Option<Rect>,
+}
+
+#[derive(Clone, Copy)]
+struct Island {
+    rect: Rect,
+    background: Option<Rect>,
+}
+
+impl Island {
+    fn independent(rect: Rect, other: Rect) -> bool {
+        let span = rect.union(other);
+        let width = u32::from(rect.width) + u32::from(other.width);
+        let height = u32::from(rect.height) + u32::from(other.height);
+        let dx = u32::from(span.width).saturating_sub(width);
+        let dy = u32::from(span.height).saturating_sub(height);
+        dx.max(dy) >= u32::from(rect.width.max(rect.height))
+    }
+
+    fn allows(&self, region: Rect) -> bool {
+        self.background
+            .is_some_and(|area| area.intersect(region) == Some(region))
+    }
 }
 
 impl Feedback {
-    fn observe(&mut self, changes: &[Rect]) -> bool {
-        let waiting = self.candidates.is_empty();
-        let priority = |rect: &Rect| {
-            let outside = matches!(self.focus, Interaction::Pointer([x,y]) if !rect.contains(x,y));
-            (outside, rect.area())
+    fn observe(&mut self, frame: Publication<'_>) -> bool {
+        if let Some(active) = self.candidate
+            && frame.changes.iter().all(|&region| active.allows(region))
+        {
+            return false;
+        }
+        self.candidate = None;
+        let &[rect] = frame.changes else {
+            return false;
         };
-        for &rect in changes {
-            let rank = priority(&rect);
-            let slot = self.candidates.partition_point(|r| priority(r) < rank);
-            if slot == MAX_DAMAGE || self.candidates[slot..].contains(&rect) {
-                continue;
-            }
-            self.candidates.truncate(MAX_DAMAGE - 1);
-            self.candidates.insert(slot, rect);
+        if self.focus.is_some_and(|[x, y]| !rect.contains(x, y)) {
+            return false;
         }
-        waiting && !self.candidates.is_empty()
-    }
-
-    fn select(
-        &mut self,
-        viewport: Rect,
-        moving: impl Iterator<Item = Rect> + Clone,
-        bytes: usize,
-    ) -> Areas {
-        let mut selected = Areas::new();
-        let mut room = bytes;
-        let candidates = self
-            .candidates
-            .drain(..)
-            .filter_map(|r| r.intersect(viewport));
-        for rect in candidates {
-            let limit = if selected.is_empty() {
-                bytes.saturating_mul(8)
-            } else {
-                room / 4
-            };
-            if rect.area() > limit || rect == viewport {
-                continue;
-            }
-            let video = moving.clone().any(|region| {
-                let overlap = region.intersect(rect).map_or(0, Rect::area);
-                overlap >= region.area().div_ceil(2)
-            });
-            if video {
-                continue;
-            }
-            selected.add(rect);
-            room = room.saturating_sub(rect.area() * 4);
-            if room == 0 {
-                break;
-            }
-        }
-        selected
+        let background = frame.previous.filter(|&old| Island::independent(rect, old));
+        self.candidate = Some(Island { rect, background });
+        true
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Capture {
     Fresh,
+    Feedback,
     Scroll,
     Page,
     Pending,
@@ -91,6 +83,7 @@ struct DamageRegions {
     regions: Areas,
     spare: Areas,
     feedback: Option<Feedback>,
+    scrolling: Option<Instant>,
 }
 
 impl DamageRegions {
@@ -134,6 +127,14 @@ impl DamageQueue {
         let now = Instant::now();
         let mut pending = self.pending.lock().unwrap();
         let until = now + horizon;
+        let focus = match focus {
+            Interaction::Scroll => {
+                pending.scrolling = Some(until);
+                return;
+            }
+            Interaction::Pointer(point) => Some(point),
+            Interaction::Key => None,
+        };
         if let Some(previous) = &mut pending.feedback
             && previous.focus == focus
             && previous.until >= now
@@ -144,50 +145,50 @@ impl DamageQueue {
         pending.feedback = Some(Feedback {
             focus,
             until,
-            candidates: Areas::new(),
+            candidate: None,
         });
     }
 
     pub fn cancel_feedback(&self) {
-        self.pending.lock().unwrap().feedback = None;
-    }
-
-    pub fn feedback(
-        &self,
-        viewport: Rect,
-        moving: impl Iterator<Item = Rect> + Clone,
-        bytes: usize,
-    ) -> Areas {
         let mut pending = self.pending.lock().unwrap();
-        let Some(feedback) = &mut pending.feedback else {
-            return Areas::new();
-        };
-        let selected = feedback.select(viewport, moving, bytes);
-        if !selected.is_empty() {
-            pending.feedback = None;
-            for &region in &selected {
-                pending.regions.subtract(region);
-            }
-        }
-        selected
+        pending.feedback = None;
+        pending.scrolling = None;
     }
 
-    fn publish(&self, changes: &[Rect], now: Instant) {
+    pub(super) fn feedback(&self, viewport: Rect, bytes: usize) -> Option<Rect> {
+        let mut pending = self.pending.lock().unwrap();
+        let feedback = pending.feedback.as_ref()?;
+        let candidate = feedback.candidate?;
+        let rect = candidate.rect;
+        let limit = bytes.saturating_mul(8);
+        if rect.area() > limit || Instant::now() > feedback.until {
+            return None;
+        }
+        let uncertain =
+            |&other: &Rect| other != rect && (other.area() <= limit || !candidate.allows(other));
+        if pending.regions.iter().any(uncertain) {
+            return None;
+        }
+        if rect == viewport || rect.intersect(viewport) != Some(rect) {
+            return None;
+        }
+        let index = pending.regions.iter().position(|&area| area == rect)?;
+        pending.regions.swap_remove(index);
+        pending.feedback = None;
+        Some(rect)
+    }
+
+    fn publish(&self, frame: Publication<'_>, now: Instant) {
         let mut pending = self.pending.lock().unwrap();
         pending.published = Some(now);
-        for &region in changes {
+        let mut wake = false;
+        if let Some(mut feedback) = pending.feedback.take().filter(|f| now <= f.until) {
+            wake = feedback.observe(frame);
+            pending.feedback = Some(feedback);
+        }
+        for &region in frame.changes {
             pending.add(region);
         }
-        let wake = match &mut pending.feedback {
-            Some(feedback) if now <= feedback.until => {
-                feedback.focus != Interaction::Scroll && feedback.observe(changes)
-            }
-            Some(_) => {
-                pending.feedback = None;
-                false
-            }
-            None => false,
-        };
         drop(pending);
         if wake {
             self.wake.notify_one();
@@ -196,18 +197,9 @@ impl DamageQueue {
     }
 
     pub fn add(&self, region: Rect) {
-        self.pending.lock().unwrap().add(region);
-        self.notify.notify_one();
-    }
-
-    pub fn defer(&self, regions: impl ExactSizeIterator<Item = Rect>) {
-        if regions.len() == 0 {
-            return;
-        }
         let mut pending = self.pending.lock().unwrap();
-        for region in regions {
-            pending.add(region);
-        }
+        pending.feedback = None;
+        pending.add(region);
         drop(pending);
         self.notify.notify_one();
     }
@@ -217,15 +209,17 @@ impl DamageQueue {
         let recent = pending
             .published
             .is_some_and(|at| at.elapsed() <= CONTINUITY);
-        recent && pending.regions.covers_motion(region)
+        recent && pending.regions.covers(region, region.area() / 2)
     }
 
     pub(super) fn snapshot(&self, viewport: Rect, regions: &mut Vec<Rect>) -> Capture {
         let mut pending = self.pending.lock().unwrap();
-        let scroll = pending.feedback.as_mut().is_some_and(|feedback| {
-            feedback.candidates.clear();
-            feedback.focus == Interaction::Scroll && Instant::now() <= feedback.until
-        });
+        if let Some(feedback) = &mut pending.feedback {
+            feedback.candidate = None;
+        }
+        let scroll = pending
+            .scrolling
+            .is_some_and(|until| Instant::now() <= until);
         regions.clear();
         let fresh = pending
             .published
@@ -236,7 +230,10 @@ impl DamageQueue {
         if regions.len() > 1 {
             let bounds = regions.iter().copied().reduce(Rect::union).unwrap();
             let area: usize = regions.iter().map(|r| r.area()).sum();
-            if area >= bounds.area().div_ceil(2) || regions.len() > MAX_DAMAGE {
+            let dense = area >= bounds.area().div_ceil(2) || regions.len() > MAX_DAMAGE;
+            let overlap =
+                |(i, r): (usize, &Rect)| regions[..i].iter().any(|&s| r.intersect(s).is_some());
+            if dense || regions.iter().enumerate().any(overlap) {
                 regions.clear();
                 regions.push(bounds);
             }
@@ -296,6 +293,20 @@ impl BgraImage<'_> {
         Ok(())
     }
 
+    fn rows(&self, region: Rect) -> impl Iterator<Item = &[[u8; 4]]> {
+        let x = usize::from(region.x) * 4;
+        let width = usize::from(region.width) * 4;
+        (region.y..region.y + region.height).map(move |y| {
+            let row = if self.inverted {
+                self.height - 1 - y
+            } else {
+                y
+            };
+            let start = usize::from(row) * self.stride + x;
+            self.data[start..start + width].as_chunks().0
+        })
+    }
+
     fn changed(source: &[[u8; 4]], target: &[[u8; 4]]) -> Option<std::ops::Range<usize>> {
         let (blocks, _) = source.as_chunks::<8>();
         let (reference, _) = target.as_chunks::<8>();
@@ -313,55 +324,64 @@ impl BgraImage<'_> {
 }
 
 impl Frame {
-    fn copy_region(&mut self, image: &BgraImage<'_>, region: Rect, trim: bool) {
-        let row_bytes = usize::from(region.width) * 4;
-        let x = usize::from(region.x) * 4;
+    fn changed_columns(&self, image: &BgraImage<'_>, region: Rect) -> Columns {
+        let width = usize::from(region.width);
+        let mut columns = Columns::new(width);
+        let mut remaining = columns.occupied.len();
+        let stride = usize::from(image.width);
+        let start = usize::from(region.y) * stride + usize::from(region.x);
+        let previous = self.pixels.as_chunks::<4>().0[start..].chunks(stride);
+        for (src, dst) in image.rows(region).zip(previous) {
+            let pairs = src.chunks(Columns::LANES).zip(dst.chunks(Columns::LANES));
+            for (active, (a, b)) in columns.occupied.iter_mut().zip(pairs) {
+                if *active || BgraImage::changed(a, &b[..a.len()]).is_none() {
+                    continue;
+                }
+                *active = true;
+                remaining -= 1;
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        columns
+    }
+
+    fn copy_region(&mut self, image: &BgraImage<'_>, region: Rect) {
+        let stride = usize::from(image.width);
+        let start = usize::from(region.y) * stride + usize::from(region.x);
+        let destination = self.pixels.as_chunks_mut::<4>().0[start..].chunks_mut(stride);
         let mut changed: Option<Rect> = None;
-        for y in region.y..region.y + region.height {
-            let source_y = if image.inverted {
-                image.height - 1 - y
-            } else {
-                y
-            };
-            let source = usize::from(source_y) * image.stride + x;
-            let target = usize::from(y) * usize::from(image.width) * 4 + x;
-            let source = &image.data[source..source + row_bytes];
-            let target = &mut self.pixels[target..target + row_bytes];
-            let source = source.as_chunks::<4>().0;
-            let target = target.as_chunks_mut::<4>().0;
-            let span = if trim {
-                BgraImage::changed(source, target)
-            } else {
-                Some(0..source.len())
-            };
-            let Some(span) = span else {
+        for (index, (source, dest)) in image.rows(region).zip(destination).enumerate() {
+            let target = &mut dest[..source.len()];
+            let Some(span) = BgraImage::changed(source, target) else {
                 if self.changes.len() < MAX_DAMAGE {
                     self.changes.extend(changed.take());
                 }
                 continue;
             };
-            if trim {
-                let left = region.x + span.start as u16;
-                let line = Rect::new(left, y, span.len() as u16, 1);
-                changed = Some(changed.map_or(line, |rect| rect.union(line)));
-            }
+            let left = region.x + span.start as u16;
+            let line = Rect::new(left, region.y + index as u16, span.len() as u16, 1);
+            changed = Some(changed.map_or(line, |rect| rect.union(line)));
             for (src, dst) in source[span.clone()].iter().zip(&mut target[span]) {
                 *dst = [src[2], src[1], src[0], 255];
             }
         }
-        if trim {
-            self.changes.extend(changed);
-        } else {
-            self.changes.push(region);
-        }
+        self.changes.extend(changed);
     }
 
     fn update(&mut self, image: BgraImage<'_>, damage: &[Rect], interactive: bool) {
         self.changes.clear();
         let bounds = self.bounds;
         for rect in damage.iter().filter_map(|r| r.intersect(bounds)) {
-            let trim = interactive || rect.area() < bounds.area() / 2;
-            self.copy_region(&image, rect, trim);
+            if !interactive || usize::from(rect.width) <= Columns::LANES {
+                self.copy_region(&image, rect);
+                continue;
+            }
+            let columns = self.changed_columns(&image, rect);
+            for band in columns.bands(rect) {
+                self.copy_region(&image, band);
+            }
         }
     }
 
@@ -416,16 +436,25 @@ impl Framebuffer {
         if bounds != surface.bounds {
             surface.pixels.resize(bounds.area() * 4, 0);
             surface.changes.clear();
-            surface.copy_region(&image, bounds, false);
+            surface.copy_region(&image, bounds);
             surface.bounds = bounds;
             self.publish(bounds, None);
             return Ok(());
         }
         let now = Instant::now();
         let interactive = self.waiting_for_feedback(now);
+        let previous = if surface.changes.len() < MAX_DAMAGE {
+            surface.changes.iter().copied().reduce(Rect::union)
+        } else {
+            None
+        };
         surface.update(image, damage, interactive);
         if !surface.changes.is_empty() {
-            self.publish(bounds, Some(&surface.changes));
+            let frame = Publication {
+                changes: &surface.changes,
+                previous,
+            };
+            self.publish(bounds, Some(frame));
         }
         Ok(())
     }
@@ -437,8 +466,7 @@ impl Framebuffer {
             let Some(feedback) = &pending.feedback else {
                 return false;
             };
-            let immediate = feedback.focus != Interaction::Scroll;
-            immediate && now <= feedback.until && feedback.candidates.is_empty()
+            now <= feedback.until && feedback.candidate.is_none()
         })
     }
 
@@ -453,15 +481,15 @@ impl Framebuffer {
         (bounds, queue)
     }
 
-    fn publish(&self, bounds: Rect, changes: Option<&[Rect]>) {
+    fn publish(&self, bounds: Rect, frame: Option<Publication<'_>>) {
         let now = Instant::now();
         let mut receivers = self.shared.receivers.lock().expect("receivers");
         receivers.retain(|receiver| {
             let Some(queue) = receiver.upgrade() else {
                 return false;
             };
-            if let Some(changes) = changes {
-                queue.publish(changes, now);
+            if let Some(frame) = frame {
+                queue.publish(frame, now);
             } else {
                 queue.reset(bounds);
             }

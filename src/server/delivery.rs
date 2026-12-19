@@ -7,7 +7,7 @@ use linux_raw_sys::net::{TCP_RTO_MIN_US, tcp_info};
 use socket2::SockRef;
 use tokio::net::TcpStream;
 
-use super::protocol::{FrameUpdate, ServerFence};
+use super::protocol::{FrameUpdate, ServerReply};
 
 pub(super) const FRAME_BUDGET: Duration = Duration::from_millis(40);
 pub(super) const INITIAL_SEGMENTS: usize = 10;
@@ -87,18 +87,26 @@ impl Transport {
         }
         let info = unsafe { info.assume_init() };
         let segment = info.tcpi_snd_mss as usize;
-        let segments = INITIAL_SEGMENTS.max(info.tcpi_snd_cwnd as usize);
-        let capacity = segment.saturating_mul(segments);
-        let delivered = info.tcpi_bytes_acked.min(capacity as u64) as usize;
-        let window = match info.tcpi_total_retrans {
-            0 => InitialWindow::Delivered(delivered),
-            _ if delivered < capacity => InitialWindow::Recovery(capacity),
-            _ => InitialWindow::Unknown,
+        let cwnd = info.tcpi_snd_cwnd as usize;
+        let initial = segment.saturating_mul(INITIAL_SEGMENTS);
+        let acknowledged = info.tcpi_bytes_acked as usize;
+        let rtt = Duration::from_micros(info.tcpi_rtt.into());
+        let base = Duration::from_micros(info.tcpi_min_rtt.into());
+        let delayed = !base.is_zero() && rtt.saturating_sub(base) > FRAME_BUDGET;
+        let troubled = info.tcpi_total_retrans != 0 || delayed;
+        let window = if !troubled {
+            let capacity = segment.saturating_mul(cwnd.max(INITIAL_SEGMENTS));
+            InitialWindow::Delivered(acknowledged.min(capacity))
+        } else if acknowledged < initial {
+            let segments = cwnd.clamp(2, INITIAL_SEGMENTS);
+            InitialWindow::Recovery(segment * segments)
+        } else {
+            InitialWindow::Unknown
         };
         Self {
             rate: info.tcpi_delivery_rate,
             queued: info.tcpi_notsent_bytes,
-            rtt: Duration::from_micros(info.tcpi_rtt.into()),
+            rtt,
             app_limited: info.tcpi_delivery_rate_app_limited() != 0,
             window,
         }
@@ -157,7 +165,7 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
-    const MIN_FRAME: usize = ServerFence::PROBE_BYTES + 4 + FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
+    const MIN_FRAME: usize = ServerReply::PROBE_BYTES + 4 + FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
 
     pub fn new(segment: usize) -> Self {
         Self {
@@ -174,21 +182,35 @@ impl Delivery {
     }
 
     pub fn subscribe(&mut self, sample: impl FnOnce() -> Transport) {
-        if self.confirmed > ServerFence::PROBE_BYTES as u64 {
+        if self.confirmed > ServerReply::PROBE_BYTES as u64 {
             return;
         }
         let transport = sample();
         let InitialWindow::Delivered(bytes) = transport.window else {
             return;
         };
+        let rtt = transport.rtt;
+        if !rtt.is_zero() {
+            let baseline = self
+                .base_rtt
+                .map_or(rtt, |base| Budget::baseline(base, rtt));
+            self.base_rtt = Some(baseline);
+        }
         let capacity = transport.rate as f64 * self.horizon().as_secs_f64();
         self.window = self.window.max(bytes.min(capacity as usize));
     }
 
-    pub fn feedback_available(&self) -> bool {
-        self.flights
-            .iter()
-            .all(|flight| flight.flow != Flow::Feedback)
+    pub fn feedback_window(&self) -> usize {
+        let mut room = self.segment;
+        let mut previous = self.confirmed;
+        for flight in &self.flights {
+            if flight.flow == Flow::Feedback {
+                let bytes = (flight.end - previous) as usize;
+                room = room.saturating_sub(bytes);
+            }
+            previous = flight.end;
+        }
+        room
     }
 
     pub fn permits(&self, flow: Flow, bytes: usize) -> bool {
@@ -199,7 +221,7 @@ impl Delivery {
             return false;
         };
         if flow == Flow::Feedback && bytes <= self.segment {
-            return self.feedback_available();
+            return bytes <= self.feedback_window();
         }
         if first.sent.elapsed() >= base + FRAME_BUDGET {
             return false;
@@ -226,7 +248,7 @@ impl Delivery {
     }
 
     pub fn checkpoint(&mut self, flow: Flow, payload: usize, sent: Instant) -> u64 {
-        let outstanding = self.outstanding() + payload + ServerFence::PROBE_BYTES;
+        let outstanding = self.outstanding() + payload + ServerReply::PROBE_BYTES;
         let end = self.confirmed + outstanding as u64;
         let flight = Flight {
             end,

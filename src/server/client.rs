@@ -7,10 +7,10 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::ReadHalf;
 use tokio::sync::{broadcast, mpsc};
 
-use super::datagram::{BODY, Command, ENCODING, Hub, Packet};
+use super::datagram::{BODY, Command, Hub, Packet};
 use super::delivery::{Delivery, Transport};
 use super::framebuffer::Interaction;
-use super::protocol::{ClientMessage, DisplayCommand, PROTOCOL_VERSION, ServerFence};
+use super::protocol::{ClientMessage, DisplayCommand, PROTOCOL_VERSION, ServerReply};
 use super::render::{Renderer, Rendering};
 use super::updates::Updates;
 use super::vnc::{Client, ServerEvent};
@@ -28,12 +28,12 @@ impl Client {
             }
         };
         let (reader, writer) = stream.split();
-        let (updates, fences) = Updates::new(writer, rendering.clone(), clipboard);
+        let (updates, replies) = Updates::new(writer, rendering.clone(), clipboard);
         let mut input = Input {
             reader,
             client: &self,
             control: &rendering,
-            fences,
+            replies,
             route: Route::Waiting,
             reliable: Cursor::default(),
             applied: Cursor::default(),
@@ -159,7 +159,7 @@ struct Input<'a> {
     reader: ReadHalf<'a>,
     client: &'a Client,
     control: &'a Rendering,
-    fences: mpsc::Sender<ServerFence>,
+    replies: mpsc::Sender<ServerReply>,
     route: Route,
     reliable: Cursor,
     applied: Cursor,
@@ -184,7 +184,7 @@ impl Input<'_> {
     }
 
     async fn dispatch(&mut self, message: ClientMessage) -> io::Result<()> {
-        let mut fence = None;
+        let mut reply = None;
         match message {
             ClientMessage::Datagram(answer) => self.register(&answer)?,
             ClientMessage::Receipt { sequence, loss } => {
@@ -193,10 +193,10 @@ impl Input<'_> {
                     self.control.credit.notify_one();
                 }
             }
-            ClientMessage::FenceRequest { reply } => fence = Some(ServerFence::Write(reply)),
+            ClientMessage::FenceRequest { reply: bytes } => reply = Some(ServerReply::Fence(bytes)),
             ClientMessage::FenceResponse(Some(end)) => self.acknowledge(end),
             ClientMessage::FenceResponse(None) => {}
-            ClientMessage::Display(command) => fence = self.display(command).await?,
+            ClientMessage::Display(command) => reply = self.display(command)?,
             ClientMessage::Key { down, key } => {
                 self.reliable.edge += 1;
                 self.key(self.reliable.edge, down, key);
@@ -213,32 +213,26 @@ impl Input<'_> {
                 let _ = self.client.shared.events.send(event);
             }
         }
-        if let Some(fence) = fence {
-            self.fences.send(fence).await.map_err(io::Error::other)?;
+        if let Some(reply) = reply {
+            self.replies.send(reply).await.map_err(io::Error::other)?;
         }
         Ok(())
     }
 
-    async fn display(&mut self, command: DisplayCommand) -> io::Result<Option<ServerFence>> {
+    fn display(&mut self, command: DisplayCommand) -> io::Result<Option<ServerReply>> {
         self.client.audit.parameters(&command);
-        if let DisplayCommand::SetEncodings(ids) = &command {
-            self.negotiate(ids).await?;
-        }
+        let waiting = matches!(self.route, Route::Waiting) && self.client.hub.is_some();
+        let offer = match &command {
+            DisplayCommand::SetEncodings(caps) if waiting && caps.media => {
+                let (state, request) = Hub::offer()?;
+                self.route = Route::Offered(Box::new(state));
+                Some(request)
+            }
+            _ => None,
+        };
         let socket = self.reader.as_ref();
-        self.control.receive(command, || Transport::sample(socket))
-    }
-
-    async fn negotiate(&mut self, encodings: &[i32]) -> io::Result<()> {
-        if !matches!(self.route, Route::Waiting) || self.client.hub.is_none() {
-            return Ok(());
-        }
-        if !encodings.contains(&ENCODING) {
-            return Ok(());
-        }
-        let (state, request) = Hub::offer()?;
-        self.route = Route::Offered(Box::new(state));
-        let offer = ServerFence::Write(request);
-        self.fences.send(offer).await.map_err(io::Error::other)
+        self.control
+            .receive(command, offer, || Transport::sample(socket))
     }
 
     fn register(&mut self, answer: &[u8]) -> io::Result<()> {
@@ -248,7 +242,7 @@ impl Input<'_> {
         };
         let remote = self.reader.as_ref().peer_addr()?.ip();
         let (peer, rx) = hub.register(*state, answer, remote)?;
-        self.control.media.lock().unwrap().peer = Some(peer);
+        self.control.media.lock().unwrap().register(peer);
         self.route = Route::Receiving(rx);
         Ok(())
     }
@@ -264,6 +258,9 @@ impl Input<'_> {
         let Some(command) = command else {
             return;
         };
+        if matches!(command, Command::Probe { ready: true }) {
+            self.control.credit.notify_one();
+        }
         if let Command::Status {
             history,
             fence,
@@ -288,8 +285,8 @@ impl Input<'_> {
     fn sample(&mut self, buttons: u8, point: [u16; 2]) {
         if buttons == self.reliable.buttons {
             let current = self.reliable.edge == self.applied.edge && self.applied.motion == 0;
-            if current && self.pointer != Some(point) {
-                self.pointer(point);
+            if current {
+                self.pointer(point, buttons);
             }
             return;
         }
@@ -346,15 +343,7 @@ impl Input<'_> {
             return;
         }
         self.applied.edge = id;
-        let wheel = (self.applied.buttons | buttons) & 0x78 != 0;
-        self.applied.buttons = buttons;
-        let focus = if wheel {
-            Interaction::Scroll
-        } else {
-            Interaction::Pointer(point)
-        };
-        self.control.interact(focus);
-        self.pointer(point);
+        self.pointer(point, buttons);
     }
 
     fn motion(&mut self, edge: u64, id: u64, point: [u16; 2]) {
@@ -362,20 +351,25 @@ impl Input<'_> {
             return;
         }
         self.applied.motion = id;
-        if self.pointer == Some(point) {
-            return;
-        }
-        if self.applied.buttons & !0x78 != 0 {
-            self.control.interact(Interaction::Pointer(point));
-        }
-        self.pointer(point);
+        self.pointer(point, self.applied.buttons);
     }
 
-    fn pointer(&mut self, [x, y]: [u16; 2]) {
-        self.pointer = Some([x, y]);
+    fn pointer(&mut self, point: [u16; 2], buttons: u8) {
+        let previous = std::mem::replace(&mut self.applied.buttons, buttons);
+        if previous == buttons && self.pointer == Some(point) {
+            return;
+        }
+        let held = previous | buttons;
+        if held & 0x78 != 0 {
+            self.control.interact(Interaction::Scroll);
+        } else if held != 0 {
+            self.control.interact(Interaction::Pointer(point));
+        }
+        self.pointer = Some(point);
+        let [x, y] = point;
         let event = ServerEvent::PointerMove {
             client_id: self.client.id,
-            button_mask: self.applied.buttons,
+            button_mask: buttons,
             x,
             y,
         };

@@ -5,15 +5,13 @@ use std::time::Instant;
 use tokio::sync::{Notify, Semaphore};
 
 use super::Renderer;
-use crate::encoding::PixelFormat;
+use crate::encoding::{PixelFormat, Selection};
 use crate::rect::Rect;
 use crate::server::datagram::{self, DeliveryRoute, Media};
 use crate::server::delivery::{Budget, Delivery, Flow, Transport};
 use crate::server::framebuffer::{Capture, DamageQueue, Framebuffer, Interaction};
 use crate::server::motion::CONTINUITY;
-use crate::server::protocol::{
-    DisplayCommand, ENCODING_CONTINUOUS_UPDATES, ENCODING_DESKTOP_SIZE, ENCODING_FENCE, ServerFence,
-};
+use crate::server::protocol::{Capabilities, DisplayCommand, ServerReply};
 
 #[derive(Clone, Copy, Default)]
 enum Continuous {
@@ -26,14 +24,13 @@ enum Continuous {
 #[derive(Default)]
 struct Pending {
     format: Option<PixelFormat>,
-    encodings: Option<Vec<i32>>,
+    encodings: Option<Selection>,
     request: Option<Rect>,
     direct: Option<Budget>,
     refresh: Option<Rect>,
     continuous: Continuous,
     supports_resize: bool,
     fence_announced: bool,
-    end_updates: u64,
 }
 
 impl Pending {
@@ -64,26 +61,34 @@ impl Pending {
         self.continuous = if enabled {
             Continuous::Active(region)
         } else {
-            self.end_updates += 1;
             Continuous::Paused
         };
         Ok(())
     }
 
-    fn select(&mut self, encodings: Vec<i32>) -> bool {
-        let fence = encodings.contains(&ENCODING_FENCE);
-        let announce = fence && !self.fence_announced;
-        self.fence_announced |= fence;
-        let continuous = fence && encodings.contains(&ENCODING_CONTINUOUS_UPDATES);
-        if !continuous {
+    fn select(
+        &mut self,
+        caps: Capabilities,
+        offer: Option<[u8; datagram::OFFER_BYTES]>,
+    ) -> Option<ServerReply> {
+        let probe = caps.fence && !self.fence_announced;
+        self.fence_announced |= caps.fence;
+        let continuous = caps.continuous && matches!(self.continuous, Continuous::Unsupported);
+        if !caps.continuous {
             self.continuous = Continuous::Unsupported;
-        } else if matches!(self.continuous, Continuous::Unsupported) {
+        } else if continuous {
             self.continuous = Continuous::Paused;
-            self.end_updates += 1;
         }
-        self.supports_resize = encodings.contains(&ENCODING_DESKTOP_SIZE);
-        self.encodings = Some(encodings);
-        announce
+        self.supports_resize = caps.resize;
+        self.encodings = Some(caps.pixels);
+        if !probe && !continuous && offer.is_none() {
+            return None;
+        }
+        Some(ServerReply::Announce {
+            offer,
+            probe,
+            continuous,
+        })
     }
 }
 
@@ -141,17 +146,18 @@ impl Rendering {
     pub fn receive(
         &self,
         command: DisplayCommand,
+        offer: Option<[u8; datagram::OFFER_BYTES]>,
         transport: impl FnOnce() -> Transport,
-    ) -> io::Result<Option<ServerFence>> {
+    ) -> io::Result<Option<ServerReply>> {
         let mut pending = self.pending.lock().expect("client control");
-        let mut announce_fence = false;
+        let mut reply = None;
         match command {
             DisplayCommand::SetPixelFormat(format) => {
                 pending.format = Some(format);
             }
             DisplayCommand::SetEncodings(encodings) => {
                 self.damage.cancel_feedback();
-                announce_fence = pending.select(encodings);
+                reply = pending.select(encodings, offer);
             }
             DisplayCommand::UpdateRequest {
                 incremental,
@@ -167,13 +173,15 @@ impl Rendering {
                 pending.subscribe(enabled, region)?;
                 if enabled {
                     self.delivery.lock().unwrap().subscribe(transport);
+                } else {
+                    reply = Some(ServerReply::End);
                 }
                 self.damage.cancel_feedback();
             }
         }
         drop(pending);
         self.damage.wake.notify_one();
-        Ok(announce_fence.then_some(ServerFence::Advertise))
+        Ok(reply)
     }
 
     fn schedule(&self, renderer: &Renderer) -> Schedule {
@@ -184,7 +192,10 @@ impl Rendering {
             _ => pending.request.is_some(),
         };
         let media = self.media.lock().unwrap();
-        let route = media.route(renderer.encoder.independent(), delivery.drained());
+        let route = media.route(
+            renderer.encoder.independent() && renderer.encoder.pages,
+            delivery.drained(),
+        );
         let handoff = match route {
             DeliveryRoute::Draining(until) if interested && pending.request.is_none() => {
                 Some(until)
@@ -320,32 +331,54 @@ impl Renderer {
             return budget.map(|_| Flow::Stream);
         }
         let mut media = source.media.lock().unwrap();
-        let route = media.route(self.encoder.independent(), delivery.drained());
+        let route = media.route(
+            self.encoder.independent() && self.encoder.pages,
+            delivery.drained(),
+        );
         if matches!(route, DeliveryRoute::Media) {
             plan.datagram = budget.and_then(|link| media.plan(link.bytes));
         }
         plan.budget = plan.datagram.map(|channel| channel.budget).or(budget);
-        let feedback = delivery.feedback_available();
-        let blocked = matches!(route, DeliveryRoute::Draining(_)) || media.pending();
+        let feedback = delivery
+            .feedback_window()
+            .checked_sub(ServerReply::PROBE_BYTES);
+        let draining = matches!(route, DeliveryRoute::Draining(_));
+        let blocked = draining || media.pending();
         drop(media);
         drop(delivery);
-        if feedback && self.select_feedback(&source.damage, plan) {
+        if !draining
+            && let Some(room) = feedback
+            && self.select_feedback(&source.damage, plan, room)
+        {
             return Some(Flow::Feedback);
         }
         plan.budget.filter(|_| !blocked).map(|_| Flow::Stream)
     }
 
-    fn select_feedback(&mut self, damage: &DamageQueue, plan: &mut UpdatePlan) -> bool {
-        let active = self.encoder.video.iter().flat_map(|video| video.active());
-        let minimum = self.encoder.minimum_batch();
-        let room = plan.budget.map_or(minimum, |link| link.bytes);
-        let selected = damage.feedback(plan.viewport, active, room);
-        if selected.is_empty() {
+    fn select_feedback(
+        &mut self,
+        damage: &DamageQueue,
+        plan: &mut UpdatePlan,
+        reserve: usize,
+    ) -> bool {
+        let room = plan.budget.map_or(reserve, |link| link.bytes.min(reserve));
+        if !self.encoder.independent() || room < self.encoder.minimum_batch() {
             return false;
         }
+        if self
+            .page
+            .as_ref()
+            .is_some_and(|page| page.continues(plan, damage))
+        {
+            return false;
+        }
+        let Some(selected) = damage.feedback(plan.viewport, room) else {
+            return false;
+        };
+        self.cancel_page(damage);
         self.regions.clear();
-        self.regions.extend(selected);
-        plan.budget.get_or_insert(Budget {
+        self.regions.push(selected);
+        plan.budget = Some(Budget {
             bytes: room,
             capacity: room,
         });
@@ -353,7 +386,6 @@ impl Renderer {
     }
 
     fn configure(&mut self, pending: &mut Pending, damage: &DamageQueue) {
-        self.end_updates = std::mem::take(&mut pending.end_updates);
         if pending.format.is_none() && pending.encodings.is_none() {
             return;
         }
@@ -366,7 +398,6 @@ impl Renderer {
             });
         }
         let encodings = pending.encodings.take();
-        self.encoder
-            .configure(pending.format.take(), encodings.as_deref());
+        self.encoder.configure(pending.format.take(), encodings);
     }
 }

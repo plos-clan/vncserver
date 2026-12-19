@@ -1,6 +1,7 @@
 use bytes::{BufMut, BytesMut};
 use std::collections::VecDeque;
 use std::io;
+use std::ops::Range;
 use std::time::Instant;
 
 use openh264::OpenH264API;
@@ -23,38 +24,62 @@ struct I420(Vec<u8>);
 
 impl I420 {
     fn convert(&mut self, image: Image<'_>, crop: Rect) -> io::Result<YUVSlices<'_>> {
+        let bounds = Rect::new(0, 0, image.width, image.height);
+        if bounds.intersect(crop) != Some(crop) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let width = usize::from(crop.width);
         let height = usize::from(crop.height);
         let pitch = width.next_multiple_of(2);
         let rows = height.next_multiple_of(2);
         let luma = pitch * rows;
         let length = luma + luma / 2;
-        if self.0.len() < length {
-            self.0.resize(length, 0);
+        let stride = usize::from(image.width) * 4;
+        let offset = usize::from(crop.y) * stride + usize::from(crop.x) * 4;
+        let rgba = &image.data[offset..];
+        let incomplete = height.is_multiple_of(2) && rgba.len() < height * stride;
+        let extra = if incomplete { width * 8 } else { 0 };
+        if self.0.len() < length + extra {
+            self.0.resize(length + extra, 0);
         }
-        let (y, chroma) = self.0[..length].split_at_mut(luma);
+        let (planes, tail) = self.0.split_at_mut(length);
+        let (y, chroma) = planes.split_at_mut(luma);
         let (u, v) = chroma.split_at_mut(luma / 4);
-        let mut planes = YuvPlanarImageMut {
-            width: crop.width.into(),
-            height: crop.height.into(),
-            y_stride: pitch as u32,
-            u_stride: (pitch / 2) as u32,
-            v_stride: (pitch / 2) as u32,
-            y_plane: BufferStoreMut::Borrowed(&mut y[..pitch * height]),
-            u_plane: BufferStoreMut::Borrowed(u),
-            v_plane: BufferStoreMut::Borrowed(v),
+        let mut convert = |lines: Range<usize>, data: &[u8], step: usize| {
+            let Range { start, end } = lines;
+            let uv = start / 2 * (pitch / 2)..end.div_ceil(2) * (pitch / 2);
+            let mut output = YuvPlanarImageMut {
+                width: crop.width.into(),
+                height: (end - start) as u32,
+                y_stride: pitch as u32,
+                u_stride: (pitch / 2) as u32,
+                v_stride: (pitch / 2) as u32,
+                y_plane: BufferStoreMut::Borrowed(&mut y[start * pitch..end * pitch]),
+                u_plane: BufferStoreMut::Borrowed(&mut u[uv.clone()]),
+                v_plane: BufferStoreMut::Borrowed(&mut v[uv]),
+            };
+            rgba_to_yuv420(
+                &mut output,
+                data,
+                step as u32,
+                YuvRange::Limited,
+                YuvStandardMatrix::Bt601,
+                YuvConversionMode::Balanced,
+            )
+            .map_err(io::Error::other)
         };
-        let stride = u32::from(image.width) * 4;
-        let offset = usize::from(crop.y) * stride as usize + usize::from(crop.x) * 4;
-        rgba_to_yuv420(
-            &mut planes,
-            &image.data[offset..],
-            stride,
-            YuvRange::Limited,
-            YuvStandardMatrix::Bt601,
-            YuvConversionMode::Balanced,
-        )
-        .map_err(io::Error::other)?;
+        let direct = if incomplete { height - 2 } else { height };
+        if direct > 0 {
+            let end = (direct * stride).min(rgba.len());
+            convert(0..direct, &rgba[..end], stride)?;
+        }
+        if incomplete {
+            let pair = &rgba[direct * stride..];
+            let row = width * 4;
+            tail[..row].copy_from_slice(&pair[..row]);
+            tail[row..extra].copy_from_slice(&pair[stride..stride + row]);
+            convert(direct..height, &tail[..extra], row)?;
+        }
         if width < pitch {
             for row in y.chunks_exact_mut(pitch).take(height) {
                 row[width] = row[width - 1];
@@ -69,11 +94,14 @@ impl I420 {
     }
 }
 
+pub(crate) struct VideoRegion {
+    pub rect: Rect,
+    pub crop: Rect,
+}
+
 pub(crate) struct VideoBudget {
     pub target: usize,
     pub limit: usize,
-    pub allow_key: bool,
-    pub surface: Surface,
 }
 
 impl VideoBudget {
@@ -92,7 +120,6 @@ pub(crate) enum Picture {
     Keyframe,
     Predicted,
     Oversize,
-    Deferred,
 }
 
 struct Stream {
@@ -171,12 +198,17 @@ impl Stream {
 
 struct Track {
     rect: Rect,
-    stream: Option<Box<Stream>>,
+    stream: Box<Stream>,
+}
+
+struct Repair {
+    rect: Rect,
     updated: Instant,
 }
 
 pub(crate) struct Video {
     tracks: VecDeque<Track>,
+    repairs: VecDeque<Repair>,
     samples: I420,
     ceiling: u8,
 }
@@ -187,58 +219,68 @@ impl Video {
     pub fn new(quality: u8) -> Self {
         Self {
             tracks: VecDeque::new(),
+            repairs: VecDeque::new(),
             samples: I420::default(),
             ceiling: 40 - quality.clamp(2, 9),
         }
     }
 
-    pub fn active(&self) -> impl Iterator<Item = Rect> + Clone + '_ {
-        self.tracks
-            .iter()
-            .filter(|t| t.stream.is_some())
-            .map(|t| t.rect)
-    }
-
     pub fn oldest(&self, viewport: Rect) -> Option<Instant> {
-        self.tracks
+        self.repairs
             .iter()
-            .find(|t| t.rect.intersect(viewport).is_some())
-            .map(|t| t.updated)
+            .find(|area| area.rect.intersect(viewport).is_some())
+            .map(|area| area.updated)
     }
 
     pub fn restore(
         &mut self,
         cutoff: Instant,
         viewport: Rect,
-        mut repair: impl FnMut(Rect) -> bool,
+        mut restore: impl FnMut(Rect) -> bool,
     ) {
-        self.tracks.retain(|track| {
-            if track.updated > cutoff || track.rect.intersect(viewport).is_none() {
+        self.repairs.retain(|area| {
+            if area.updated > cutoff || area.rect.intersect(viewport).is_none() {
                 return true;
             }
-            !repair(track.rect)
+            if !restore(area.rect) {
+                return true;
+            }
+            self.tracks
+                .retain(|track| track.rect.intersect(area.rect).is_none());
+            false
         });
     }
 
-    pub fn copied(&mut self, rect: Rect) {
-        let covers = self
-            .tracks
-            .iter()
-            .position(|track| track.rect.intersect(rect) == Some(rect));
-        if let Some(index) = covers {
-            let mut track = self.tracks.remove(index).unwrap();
-            track.updated = Instant::now();
-            self.tracks.push_back(track);
-        } else {
-            self.commit(rect, None);
+    pub fn schedule_repair(&mut self, rect: Rect) {
+        let updated = Instant::now();
+        for index in (0..self.repairs.len()).rev() {
+            let prior = &self.repairs[index];
+            let Some(overlap) = prior.rect.intersect(rect) else {
+                continue;
+            };
+            let prior = self.repairs.remove(index).unwrap();
+            if overlap == rect {
+                let rect = prior.rect;
+                self.repairs.push_back(Repair { rect, updated });
+                return;
+            }
+            for piece in prior.rect.without(overlap) {
+                let remaining = Repair {
+                    rect: piece,
+                    updated: prior.updated,
+                };
+                self.repairs.insert(index, remaining);
+            }
         }
+        self.repairs.push_back(Repair { rect, updated });
     }
 
-    pub fn region(&self, detected: Rect, viewport: Rect) -> Option<Rect> {
+    pub fn region(&self, detected: Rect, viewport: Rect) -> Option<VideoRegion> {
         if detected.width < 16 || detected.height < 16 {
             return None;
         }
-        let similar = self.active().find(|&old| {
+        let mut tracks = self.tracks.iter().map(|track| track.rect);
+        let similar = tracks.find(|&old| {
             let overlap = old.intersect(detected).map_or(0, Rect::area);
             let covered = old.area().max(detected.area());
             overlap >= covered - covered / 4
@@ -253,7 +295,13 @@ impl Video {
         } else {
             (2160, 3840)
         };
-        (region.width <= width && region.height <= height).then_some(region)
+        if region.width > width || region.height > height {
+            return None;
+        }
+        Some(VideoRegion {
+            rect: region,
+            crop: region.relative_to(viewport),
+        })
     }
 
     fn aligned(area: Rect, viewport: Rect) -> Rect {
@@ -269,34 +317,26 @@ impl Video {
         Rect::new(x, y, width, height)
     }
 
-    pub fn discard(&mut self, lost: impl Iterator<Item = Rect> + Clone) {
-        self.tracks
-            .retain(|track| !lost.clone().any(|r| r == track.rect));
-    }
-
     pub fn invalidate(&mut self, region: Rect) {
-        for track in &mut self.tracks {
-            if track.rect.intersect(region).is_some() {
-                track.stream = None;
-            }
-        }
+        self.tracks
+            .retain(|track| track.rect.intersect(region).is_none());
     }
 
     pub fn encode(
         &mut self,
-        rect: Rect,
+        region: VideoRegion,
         image: Image<'_>,
-        crop: Rect,
         budget: VideoBudget,
         output: &mut BytesMut,
     ) -> io::Result<Picture> {
-        let slot = self.tracks.iter_mut().find(|track| track.rect == rect);
-        let cached = slot.and_then(|track| track.stream.take());
+        let VideoRegion { rect, crop } = region;
+        let slot = self.tracks.iter().rposition(|track| track.rect == rect);
+        let cached = slot
+            .and_then(|i| self.tracks.remove(i))
+            .map(|track| track.stream);
         let fresh = cached.is_none();
-        if fresh && !budget.allow_key {
-            return Ok(Picture::Deferred);
-        }
         let samples = self.samples.convert(image, crop)?;
+        let surface = || Surface::sample(image, crop);
         let mut stream = match cached {
             Some(mut stream) => {
                 stream.feedback(budget.target)?;
@@ -304,7 +344,7 @@ impl Video {
             }
             None => {
                 let qp = budget.quantization(rect.area(), self.ceiling);
-                Box::new(Stream::new(qp, budget.surface)?)
+                Box::new(Stream::new(qp, surface())?)
             }
         };
         let mut picture = stream.encode(&samples, budget.limit, output)?;
@@ -314,42 +354,17 @@ impl Video {
                 return Ok(Picture::Oversize);
             }
             let qp = QpRange::new(self.ceiling, self.ceiling);
-            *stream = Stream::new(qp, budget.surface)?;
+            *stream = Stream::new(qp, surface())?;
             picture = stream.encode(&samples, budget.limit, output)?;
         }
         if !matches!(picture, Picture::Oversize) {
-            self.commit(rect, Some(stream));
+            self.invalidate(rect);
+            if self.tracks.len() == Self::MAX_STREAMS {
+                self.tracks.pop_front();
+            }
+            self.tracks.push_back(Track { rect, stream });
+            self.schedule_repair(rect);
         }
         Ok(picture)
-    }
-
-    fn commit(&mut self, rect: Rect, stream: Option<Box<Stream>>) {
-        for index in (0..self.tracks.len()).rev() {
-            let track = &self.tracks[index];
-            let Some(overlap) = track.rect.intersect(rect) else {
-                continue;
-            };
-            let old = self.tracks.remove(index).unwrap();
-            for piece in old.rect.without(overlap) {
-                let residual = Track {
-                    rect: piece,
-                    stream: None,
-                    updated: old.updated,
-                };
-                self.tracks.insert(index, residual);
-            }
-        }
-        if stream.is_some() && self.active().count() >= Self::MAX_STREAMS {
-            let oldest = self.tracks.iter_mut().find(|t| t.stream.is_some());
-            if let Some(track) = oldest {
-                track.stream = None;
-            }
-        }
-        let track = Track {
-            rect,
-            stream,
-            updated: Instant::now(),
-        };
-        self.tracks.push_back(track);
     }
 }

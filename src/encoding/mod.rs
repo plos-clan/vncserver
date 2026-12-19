@@ -1,17 +1,3 @@
-// Copyright 2025 Dustin McAfee
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 use bytes::{Buf, BufMut, BytesMut};
 use std::io;
 
@@ -30,7 +16,9 @@ pub(crate) use compression::Effort;
 use compression::{Algorithm, Compression, Level, Stream};
 pub(crate) use desktop::Surface;
 pub(crate) use h264::{Picture, VideoBudget};
-pub(crate) use session::{Batch, BatchPlan, Encoded, Encoder, Image, Route, TileKind};
+pub(crate) use session::{
+    Batch, BatchPlan, Encoded, Encoder, Fidelity, Image, Route, Selection, TileKind,
+};
 
 pub(crate) const ENCODING_COPY_RECT: i32 = 1;
 const PLANAR: i32 = i32::from_be_bytes(*b"VPD1");

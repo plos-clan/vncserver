@@ -1,6 +1,8 @@
-use crate::encoding::PixelFormat;
+use super::datagram;
+use crate::encoding::{PixelFormat, Selection};
 use crate::rect::Rect;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use smallvec::SmallVec;
 use std::io::{self, ErrorKind::InvalidData};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -10,12 +12,17 @@ pub const ENCODING_DESKTOP_SIZE: i32 = -223;
 pub const ENCODING_FENCE: i32 = -312;
 pub const ENCODING_CONTINUOUS_UPDATES: i32 = -313;
 
-pub(super) enum ServerFence {
-    Advertise,
-    Write(Bytes),
+pub(super) enum ServerReply {
+    Fence(Bytes),
+    End,
+    Announce {
+        offer: Option<[u8; datagram::OFFER_BYTES]>,
+        probe: bool,
+        continuous: bool,
+    },
 }
 
-impl ServerFence {
+impl ServerReply {
     pub const PROBE_BYTES: usize = 17;
 
     pub fn probe(end: u64) -> [u8; Self::PROBE_BYTES] {
@@ -26,10 +33,46 @@ impl ServerFence {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Default)]
+pub struct Capabilities {
+    pub(super) pixels: Selection,
+    pub(super) fence: bool,
+    pub(super) continuous: bool,
+    pub(super) resize: bool,
+    pub(super) media: bool,
+    pub(super) count: usize,
+    pub(super) sample: SmallVec<[i32; 16]>,
+}
+
+impl Capabilities {
+    fn read(mut bytes: &[u8]) -> Self {
+        let mut caps = Self {
+            count: bytes.len() / 4,
+            ..Self::default()
+        };
+        let ids = (0..caps.count).map(|_| bytes.get_i32());
+        caps.pixels = ids
+            .inspect(|&id| {
+                if caps.sample.len() < 64 {
+                    caps.sample.push(id);
+                }
+                match id {
+                    ENCODING_FENCE => caps.fence = true,
+                    ENCODING_CONTINUOUS_UPDATES => caps.continuous = true,
+                    ENCODING_DESKTOP_SIZE => caps.resize = true,
+                    datagram::ENCODING => caps.media = true,
+                    _ => {}
+                }
+            })
+            .collect();
+        caps.continuous &= caps.fence;
+        caps
+    }
+}
+
 pub enum DisplayCommand {
     SetPixelFormat(PixelFormat),
-    SetEncodings(Vec<i32>),
+    SetEncodings(Capabilities),
     UpdateRequest { incremental: bool, region: Rect },
     ContinuousUpdates { enabled: bool, region: Rect },
 }
@@ -50,7 +93,6 @@ impl DisplayCommand {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
 pub enum ClientMessage {
     Display(DisplayCommand),
     Datagram([u8; 48]),
@@ -138,10 +180,8 @@ impl ClientMessage {
                 Self::Display(DisplayCommand::SetPixelFormat(format))
             }
             2 => {
-                message.advance(1);
-                let count = message.get_u16();
-                let encodings = (0..count).map(|_| message.get_i32()).collect();
-                Self::Display(DisplayCommand::SetEncodings(encodings))
+                let capabilities = Capabilities::read(&message[3..]);
+                Self::Display(DisplayCommand::SetEncodings(capabilities))
             }
             3 | 150 => Self::Display(DisplayCommand::region(kind, message)),
             4 => {

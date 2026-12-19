@@ -6,11 +6,38 @@ pub(super) const MAX_DAMAGE: usize = 32;
 
 pub(super) type Areas = SmallVec<[Rect; 4]>;
 
+pub(super) struct Columns {
+    pub occupied: SmallVec<[bool; 64]>,
+    width: usize,
+}
+
+impl Columns {
+    pub const LANES: usize = 32;
+
+    pub fn new(width: usize) -> Self {
+        let occupied = smallvec![false; width.div_ceil(Self::LANES)];
+        Self { occupied, width }
+    }
+
+    pub fn bands(&self, rect: Rect) -> impl Iterator<Item = Rect> + '_ {
+        let mut x = 0;
+        self.occupied
+            .chunk_by(|a, b| a == b)
+            .filter_map(move |group| {
+                let start = x;
+                x = (start + group.len() * Self::LANES).min(self.width);
+                let left = rect.x + start as u16;
+                let width = (x - start) as u16;
+                group[0].then(|| Rect::new(left, rect.y, width, rect.height))
+            })
+    }
+}
+
 pub(super) trait Merge {
     fn add(&mut self, rect: Rect);
     fn subtract(&mut self, rect: Rect);
     fn overlaps(&self, other: &Self) -> bool;
-    fn covers_motion(&self, rect: Rect) -> bool;
+    fn covers(&self, rect: Rect, tolerance: usize) -> bool;
 }
 
 impl Merge for Areas {
@@ -51,18 +78,17 @@ impl Merge for Areas {
             .any(|&r| other.iter().any(|&w| r.intersect(w).is_some()))
     }
 
-    fn covers_motion(&self, rect: Rect) -> bool {
-        let threshold = rect.area() / 2;
+    fn covers(&self, rect: Rect, tolerance: usize) -> bool {
         if let [only] = self.as_slice() {
             return only
                 .intersect(rect)
-                .is_some_and(|r| r.area() >= rect.area() - threshold);
+                .is_some_and(|r| r.area() >= rect.area() - tolerance);
         }
         let mut holes: Areas = smallvec![rect];
         for &area in self {
             holes.subtract(area);
             let remaining: usize = holes.iter().map(|r| r.area()).sum();
-            if remaining <= threshold {
+            if remaining <= tolerance {
                 return true;
             }
         }
@@ -70,66 +96,50 @@ impl Merge for Areas {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct VideoReference {
-    pub rect: Rect,
-    pub key: bool,
-}
-
-pub(super) struct PagePart {
-    pub generation: u32,
-    pub last: bool,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Content {
+    #[default]
+    Still,
+    Copy,
+    Video {
+        key: bool,
+    },
+    Page {
+        generation: u32,
+        last: bool,
+    },
 }
 
 #[derive(Default)]
 pub(super) struct Impact {
     pub changed: Areas,
-    pub video: SmallVec<[VideoReference; 2]>,
-    pub reads: Areas,
-    pub page: Option<PagePart>,
+    pub content: Content,
 }
 
 impl Impact {
-    pub fn has_keyframe(&self) -> bool {
-        self.video.iter().any(|frame| frame.key)
-    }
-
     pub fn dependent(&self) -> bool {
-        self.page.is_some() || !self.reads.is_empty() || self.video.iter().any(|frame| !frame.key)
+        !matches!(self.content, Content::Still | Content::Video { key: true })
     }
 
     pub fn replaces(&self, earlier: &Self) -> bool {
-        if let Some(page) = &earlier.page {
-            let replacement = self
-                .page
-                .as_ref()
-                .is_none_or(|next| next.generation != page.generation);
-            return !page.last && replacement;
+        use Content::*;
+        match earlier.content {
+            Page { generation, last } => {
+                let same = matches!(self.content, Page { generation: id, .. } if id == generation);
+                return !last && !same;
+            }
+            Video { .. } => {
+                let restart = matches!(self.content, Video { key: true });
+                return restart && self.changed == earlier.changed;
+            }
+            Still | Copy => {}
         }
-        let [region] = self.changed.as_slice() else {
-            return false;
-        };
-        if self.dependent() {
-            return false;
-        }
-        let resets = |old: &VideoReference| self.video.iter().any(|new| new.rect == old.rect);
-        if !earlier.video.iter().all(resets) {
+        if self.changed.is_empty() || self.dependent() {
             return false;
         }
         earlier
             .changed
             .iter()
-            .all(|&rect| region.intersect(rect) == Some(rect))
-    }
-
-    pub fn absorb(&mut self, other: Self) {
-        for rect in other.changed {
-            self.changed.add(rect);
-        }
-        for stream in other.video {
-            if !self.video.iter().any(|old| old.rect == stream.rect) {
-                self.video.push(stream);
-            }
-        }
+            .all(|&rect| self.changed.covers(rect, 0))
     }
 }

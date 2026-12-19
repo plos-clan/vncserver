@@ -6,7 +6,7 @@ use bytes::{BufMut, BytesMut};
 use super::feedback::{Command, Recovery, Report};
 use super::shards::{Frame, Order, Protection, Stamp};
 use super::{MTU, Packet, Peer};
-use crate::server::areas::{Impact, Merge};
+use crate::server::areas::{Areas, Content, Impact, Merge};
 use crate::server::delivery::{Budget, FRAME_BUDGET, Flow, INITIAL_SEGMENTS};
 use crate::server::motion::CONTINUITY;
 
@@ -46,9 +46,84 @@ pub(in crate::server) struct Plan {
     pub budget: Budget,
     pub key_bytes: usize,
     pub page_bytes: usize,
-    pub(super) captured: Instant,
-    pub deadline: Instant,
+    clock: LinkClock,
     pub(super) protection: Protection,
+}
+
+#[derive(Clone, Copy)]
+struct LinkClock {
+    captured: Instant,
+    rate: f64,
+    window: Duration,
+    burst_rate: f64,
+    recovery: Duration,
+}
+
+pub(super) struct Timing {
+    pub captured: Instant,
+    pub span: Duration,
+    pub expires: Instant,
+}
+
+impl LinkClock {
+    fn burst_window(self) -> Duration {
+        CONTINUITY + self.window * 2
+    }
+
+    fn plan(self, due: Instant, protection: Protection) -> Plan {
+        let queued = due.saturating_duration_since(self.captured);
+        let horizon = self.window.saturating_sub(queued).max(FRAME_BUDGET);
+        let burst = self.burst_window().saturating_sub(queued);
+        let available = self.burst_rate * burst.as_secs_f64();
+        let key_bytes = protection.payload(available as usize, true);
+        let wire = Budget::from_rate(self.rate, horizon);
+        let page_bytes = protection.payload(wire.burst(), true).min(key_bytes);
+        let budget = Budget {
+            bytes: protection.payload(wire.bytes, false).max(1),
+            capacity: protection.payload(wire.capacity, false).max(1),
+        };
+        Plan {
+            budget,
+            key_bytes,
+            page_bytes,
+            clock: self,
+            protection,
+        }
+    }
+}
+
+impl Plan {
+    pub fn expired(self) -> bool {
+        let elapsed = self.clock.captured.elapsed();
+        elapsed >= self.clock.window + self.clock.recovery
+    }
+
+    pub(super) fn timing(self, wire: usize, impact: &Impact) -> Timing {
+        let clock = self.clock;
+        let bulk = matches!(impact.content, Content::Page { .. } | Content::Video { .. });
+        let key = matches!(impact.content, Content::Video { key: true });
+        let large = wire as f64 > clock.rate * clock.window.as_secs_f64();
+        let (rate, allowance) = if key || bulk && large {
+            (clock.burst_rate, clock.burst_window())
+        } else {
+            (clock.rate, clock.window)
+        };
+        let span = Duration::from_secs_f64(wire as f64 / rate);
+        let mut recovery = clock.recovery;
+        if impact.dependent() {
+            recovery += clock.window;
+        }
+        if impact.content == Content::Copy && span < clock.window {
+            recovery += clock.recovery.saturating_sub(span);
+        }
+        let captured = clock.captured;
+        let expires = captured + allowance + recovery;
+        Timing {
+            captured,
+            span,
+            expires,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -113,7 +188,6 @@ struct Flight {
     next: usize,
     wire: Transmission,
     retry: Instant,
-    expires: Instant,
 }
 
 impl Flight {
@@ -177,7 +251,7 @@ impl Flight {
 }
 
 pub(in crate::server) struct Media {
-    pub peer: Option<Peer>,
+    peer: Option<Peer>,
     epoch: u64,
     sequence: u64,
     sent: VecDeque<Flight>,
@@ -216,12 +290,27 @@ impl Default for Media {
 impl Media {
     const INITIAL_WINDOW: usize = INITIAL_SEGMENTS * MTU;
 
+    pub fn register(&mut self, peer: Peer) {
+        self.peer = Some(peer);
+        self.last_activity = Instant::now();
+    }
+
     pub fn route(&self, independent: bool, drained: bool) -> Route {
-        let expires = self.peer.as_ref().and_then(Peer::deadline);
-        match expires {
-            Some(until) if independent && !drained => Route::Draining(until),
-            Some(_) if independent => Route::Media,
-            _ => Route::Ordered,
+        let Some(peer) = self.peer.as_ref().filter(|_| independent) else {
+            return Route::Ordered;
+        };
+        match peer.deadline() {
+            Some(_) if drained => return Route::Media,
+            Some(until) => return Route::Draining(until),
+            None => {}
+        }
+        let probing =
+            self.sequence == 0 && peer.route.as_ref().is_none_or(|r| r.valid_until.is_none());
+        let until = self.last_activity + self.deadline();
+        if probing && Instant::now() < until {
+            Route::Draining(until)
+        } else {
+            Route::Ordered
         }
     }
 
@@ -233,37 +322,17 @@ impl Media {
         }
         let protect = self.rtt > FRAME_BUDGET && peer.rx.loss() > 0.0;
         let protection = Protection::new(peer, self.loss.odds(), protect)?;
-        let captured = Instant::now();
-        let queued = self.due.saturating_duration_since(captured);
-        let span = self.window();
-        let horizon = span.saturating_sub(queued).max(FRAME_BUDGET);
-        let (rate, allowance) = self.video_window();
-        let wire = rate * allowance.saturating_sub(queued).as_secs_f64();
-        let key_bytes = protection.payload(wire as usize, true);
-        let allowance = Budget::from_rate(self.rate, horizon);
-        let page_bytes = protection.payload(allowance.burst(), true).min(key_bytes);
-        let budget = Budget {
-            bytes: protection.payload(allowance.bytes, false).max(1),
-            capacity: protection.payload(allowance.capacity, false).max(1),
-        };
-        Some(Plan {
-            budget,
-            key_bytes,
-            page_bytes,
-            captured,
-            deadline: captured + span + self.deadline(),
-            protection,
-        })
-    }
-
-    fn window(&self) -> Duration {
-        self.rtt.clamp(FRAME_BUDGET, FRAME_BUDGET * 3)
-    }
-
-    fn video_window(&self) -> (f64, Duration) {
+        let window = self.rtt.clamp(FRAME_BUDGET, FRAME_BUDGET * 3);
         let probe = self.baseline.max(FRAME_BUDGET);
-        let rate = Self::INITIAL_WINDOW as f64 / probe.as_secs_f64();
-        ((self.rate * 1.5).max(rate), CONTINUITY + self.window() * 2)
+        let base = Self::INITIAL_WINDOW as f64 / probe.as_secs_f64();
+        let clock = LinkClock {
+            captured: Instant::now(),
+            rate: self.rate,
+            window,
+            burst_rate: (self.rate * 1.5).max(base),
+            recovery: self.deadline(),
+        };
+        Some(clock.plan(self.due, protection))
     }
 
     fn minimum_rate() -> f64 {
@@ -284,7 +353,7 @@ impl Media {
             .iter()
             .enumerate()
             .filter_map(|(index, flight)| {
-                if flight.frame.count() != 1 || flight.retry >= flight.expires {
+                if flight.frame.count() != 1 || flight.retry >= flight.frame.timing.expires {
                     return None;
                 }
                 let feedback = flight.frame.flow == Flow::Feedback;
@@ -299,19 +368,22 @@ impl Media {
         if flight.next < flight.frame.count() {
             return None;
         }
-        let sent = flight.wire.last_source.unwrap_or(flight.frame.captured);
+        let sent = flight
+            .wire
+            .last_source
+            .unwrap_or(flight.frame.timing.captured);
         Some(self.last_activity.max(sent) + self.deadline())
     }
 
     pub fn expiry(&self) -> Option<Instant> {
         let oldest = self.sent.front()?;
         if self.resync {
-            return Some(oldest.frame.captured);
+            return Some(oldest.frame.timing.captured);
         }
         let retry = self.retry_index().map(|index| self.sent[index].retry);
         let validation = self.peer.as_ref().and_then(Peer::deadline);
         let deadlines = [
-            Some(oldest.expires),
+            Some(oldest.frame.timing.expires),
             self.path_deadline(oldest),
             validation,
             retry,
@@ -319,7 +391,7 @@ impl Media {
         deadlines.into_iter().flatten().min()
     }
 
-    pub fn expire(&mut self) -> Option<Impact> {
+    pub fn expire(&mut self) -> Option<Areas> {
         let now = Instant::now();
         let oldest = self.sent.front()?;
         let stalled = self.path_deadline(oldest).is_some_and(|until| now >= until);
@@ -331,33 +403,13 @@ impl Media {
             peer.challenge(route.remote, until);
             self.last_activity = now;
         }
-        if !self.resync && now < oldest.expires {
+        if !self.resync && now < oldest.frame.timing.expires {
             self.retry_single(now);
             return None;
         }
         self.rate = (self.rate * 0.75).max(Self::minimum_rate());
         self.adjusted = now;
-        if stalled || self.resync {
-            return self.discard();
-        }
-        self.rebase(now)
-    }
-
-    fn rebase(&mut self, now: Instant) -> Option<Impact> {
-        let latest = self.sent.back()?;
-        let work = &latest.frame.impact;
-        let stale = latest.expires <= now + self.rtt;
-        if self.sent.len() == 1 || stale || work.dependent() || !work.video.is_empty() {
-            return self.discard();
-        }
-        let frame = self.sent.pop_back()?.frame;
-        let mut lost = self.discard()?;
-        if lost.changed.overlaps(&frame.impact.changed) {
-            lost.absorb(frame.impact);
-        } else {
-            self.send(frame);
-        }
-        Some(lost)
+        self.discard()
     }
 
     fn retry_single(&mut self, now: Instant) {
@@ -371,8 +423,8 @@ impl Media {
         if flight.retry > now {
             return;
         }
-        if now + self.rtt / 2 >= flight.expires {
-            flight.retry = flight.expires;
+        if now + self.rtt / 2 >= flight.frame.timing.expires {
+            flight.retry = flight.frame.timing.expires;
             return;
         }
         let age = now.saturating_duration_since(flight.pacing.start);
@@ -387,14 +439,16 @@ impl Media {
         self.charge(bytes);
     }
 
-    pub fn discard(&mut self) -> Option<Impact> {
+    pub fn discard(&mut self) -> Option<Areas> {
         self.resync = false;
         if self.sent.is_empty() {
             return None;
         }
-        let mut lost = Impact::default();
+        let mut lost = Areas::new();
         for flight in self.sent.drain(..) {
-            lost.absorb(flight.frame.impact);
+            for rect in flight.frame.impact.changed {
+                lost.add(rect);
+            }
             self.spare = flight.frame.shards;
         }
         self.spare.clear();
@@ -402,7 +456,7 @@ impl Media {
         Some(lost)
     }
 
-    pub fn desktop(&mut self) -> Option<Impact> {
+    pub fn desktop(&mut self) -> Option<Areas> {
         self.epoch += 1;
         self.discard()
     }
@@ -413,10 +467,7 @@ impl Media {
             self.discard();
         }
         *next = std::mem::take(&mut self.spare);
-        self.send(frame);
-    }
 
-    fn send(&mut self, frame: Frame) {
         self.sequence += 1;
         let order = match frame.flow {
             _ if self.sent.is_empty() => Order::Independent,
@@ -431,7 +482,7 @@ impl Media {
         let now = Instant::now();
         let mut flight = self.schedule(frame, stamp, now);
         let completion = flight.pacing.completion(flight.frame.count());
-        if completion + self.rtt / 2 >= flight.expires {
+        if completion + self.rtt / 2 >= flight.frame.timing.expires {
             self.resync = true;
         } else if let Some(peer) = &mut self.peer {
             let loss = match flight.frame.flow {
@@ -447,13 +498,16 @@ impl Media {
     }
 
     fn feedback_order(&self, impact: &Impact) -> Order {
-        for pending in &self.sent {
-            let prior = &pending.frame.impact;
-            if prior.page.is_some() || prior.reads.overlaps(&impact.changed) {
-                return Order::Sequential;
-            }
+        let conflicts = self.sent.iter().any(|flight| {
+            let prior = &flight.frame.impact;
+            !matches!(prior.content, Content::Video { .. })
+                || prior.changed.overlaps(&impact.changed)
+        });
+        if impact.content != Content::Still || conflicts {
+            Order::Sequential
+        } else {
+            Order::Feedback
         }
-        Order::Feedback
     }
 
     fn schedule(&mut self, frame: Frame, stamp: Stamp, now: Instant) -> Flight {
@@ -461,24 +515,7 @@ impl Media {
         let bytes = count * frame.wire_size;
         let priority = count == 1 || frame.flow == Flow::Feedback;
         let start = if priority { now } else { self.due.max(now) };
-        let window = self.window();
-        let large = bytes as f64 > self.rate * window.as_secs_f64();
-        let key = frame.impact.has_keyframe();
-        let bulk = frame.impact.page.is_some() || !frame.impact.video.is_empty();
-        let (rate, allowance) = if key || large && bulk {
-            self.video_window()
-        } else {
-            (self.rate, window)
-        };
-        let span = Duration::from_secs_f64(bytes as f64 / rate);
-        let mut recovery = self.deadline();
-        if frame.impact.dependent() {
-            recovery += window;
-        }
-        if !frame.impact.reads.is_empty() && span < window {
-            recovery += self.deadline().saturating_sub(span);
-        }
-        let expires = frame.captured + allowance + recovery;
+        let span = frame.timing.span;
         if priority {
             self.charge(bytes);
         } else {
@@ -500,7 +537,6 @@ impl Media {
             stamp,
             pacing,
             retry,
-            expires,
         }
     }
 
@@ -510,13 +546,13 @@ impl Media {
         }
         let lifetime = self.deadline();
         let mut remaining = Budget::from_rate(self.rate, lifetime).capacity;
-        let oldest = self.sent[0].frame.captured;
+        let oldest = self.sent[0].frame.timing.captured;
         let mut depth = Duration::ZERO;
         for flight in &self.sent {
             if flight.next < flight.frame.count() {
                 return true;
             }
-            if !flight.frame.impact.reads.is_empty() {
+            if flight.frame.impact.content == Content::Copy {
                 depth += FRAME_BUDGET;
                 if depth > lifetime && oldest.elapsed() > self.rtt + FRAME_BUDGET {
                     return true;
@@ -550,9 +586,10 @@ impl Media {
 
     pub fn receive<'a>(&mut self, packet: Packet, buf: &'a mut [u8]) -> Option<Command<'a>> {
         let peer = self.peer.as_mut()?;
+        let pending = peer.deadline().is_none();
         let (size, newest) = peer.receive(packet, buf)?;
         match buf[0] {
-            0 => return Some(Command::Probe),
+            0 => return Some(Command::Probe { ready: pending }),
             1 => {}
             _ => return None,
         }
@@ -675,7 +712,7 @@ impl Media {
         pacing.spacing = interval;
         self.due = pacing.completion(count);
         flight.retry = self.due;
-        self.resync |= self.due + self.rtt / 2 >= flight.expires;
+        self.resync |= self.due + self.rtt / 2 >= flight.frame.timing.expires;
     }
 
     fn measure(&mut self, timing: Sample) {
@@ -725,7 +762,11 @@ impl Media {
             return;
         }
         let arrival = now + self.rtt / 2;
-        let remaining = flight.expires.saturating_duration_since(arrival);
+        let remaining = flight
+            .frame
+            .timing
+            .expires
+            .saturating_duration_since(arrival);
         let available = remaining.min(FRAME_BUDGET);
         let budget = (self.rate * available.as_secs_f64()) as usize;
         if budget < flight.frame.wire_size {

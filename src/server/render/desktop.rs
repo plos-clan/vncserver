@@ -3,10 +3,10 @@ use std::io;
 use std::time::Instant;
 
 use super::{DamageQueue, FrameUpdate, Impact, Renderer, Source, UpdatePlan};
-use crate::encoding::{Batch, BatchPlan, Encoded, Image, Route, Surface, TileKind};
+use crate::encoding::{Batch, BatchPlan, Encoded, Fidelity, Image, Route, Surface, TileKind};
 use crate::encoding::{ENCODING_COPY_RECT, PAGE};
 use crate::rect::Rect;
-use crate::server::areas::{Merge, PagePart};
+use crate::server::areas::{Content, Merge};
 use crate::server::delivery::{FRAME_BUDGET, Flow};
 use crate::server::delta::CopyRect;
 
@@ -23,13 +23,28 @@ impl Region {
     }
 }
 
-pub(super) struct Part {
-    source: Region,
-    tile: Rect,
-    kind: TileKind,
+#[derive(Default)]
+pub(super) struct Draft {
+    pub copies: Vec<CopyRect>,
+    parts: Vec<Part<TileKind>>,
+    patches: Vec<Part<Fidelity>>,
 }
 
-impl Part {
+impl Draft {
+    pub fn clear(&mut self) {
+        self.copies.clear();
+        self.parts.clear();
+        self.patches.clear();
+    }
+}
+
+struct Part<T> {
+    source: Region,
+    tile: Rect,
+    kind: T,
+}
+
+impl Part<TileKind> {
     pub(super) fn rect(&self) -> Rect {
         self.tile.translated(self.source.rect)
     }
@@ -61,7 +76,7 @@ impl Part {
             }
             FrameUpdate::coordinates(output, self.rect());
             let result = batch.encode(image, self.tile, self.kind, output)?;
-            if matches!(result, Encoded::Written) {
+            if matches!(result, Encoded::Written(_)) {
                 return Ok(result);
             }
             output.truncate(start);
@@ -80,8 +95,6 @@ impl Part {
 pub(super) struct Page {
     pub region: Rect,
     part: u32,
-    limit: usize,
-    datagram: bool,
     preemptible: bool,
 }
 
@@ -89,7 +102,7 @@ impl Page {
     const HEADER: usize = FrameUpdate::RECTANGLE_HEADER_BYTES + 9;
 
     pub fn continues(&self, plan: &UpdatePlan, damage: &DamageQueue) -> bool {
-        if plan.requested.is_some() || plan.datagram.is_some() != self.datagram {
+        if plan.refresh.is_some() {
             return false;
         }
         let visible = plan.viewport.intersect(self.region) == Some(self.region);
@@ -97,66 +110,59 @@ impl Page {
     }
 }
 
-#[derive(PartialEq, Eq)]
-enum Write {
-    Scroll,
-    Page,
-    Desktop,
-}
-
 impl Renderer {
     pub(super) fn cancel_page(&mut self, damage: &DamageQueue) {
-        if let Some(page) = self.page.take() {
-            self.parts.clear();
-            damage.add(page.region);
+        if self.page.take().is_none() {
+            return;
+        }
+        self.draft.clear();
+        for &region in &self.regions {
+            damage.add(region);
         }
     }
 
-    pub(super) fn tiles(&mut self, source: Region, limit: usize) -> io::Result<()> {
+    pub(super) fn tiles(
+        &mut self,
+        source: Region,
+        limit: usize,
+        translated: bool,
+    ) -> io::Result<()> {
         let image = source.image(&self.pixels)?;
-        for &crop in &self.delta.regions {
+        let crops = if translated {
+            self.draft.copies.append(&mut self.changes.copies);
+            &self.changes.patches
+        } else {
+            &self.changes.original
+        };
+        for &crop in crops {
             let tiles = self.encoder.tiles(image, crop, limit);
             let parts = tiles.map(|(tile, surface)| Part {
                 source,
                 tile,
                 kind: TileKind::Original(surface),
             });
-            self.parts.extend(parts);
+            self.draft.parts.extend(parts);
         }
         Ok(())
     }
 
-    pub(super) fn arrange(&mut self, plan: &UpdatePlan, impact: &Impact, limit: usize) {
-        if plan.refresh.is_some() {
-            self.parts.sort_unstable_by_key(|part| {
-                let rect = part.rect();
-                let photo = part.kind == TileKind::Original(Surface::Photo);
-                (photo, rect.y, rect.x)
-            });
-        }
-        self.parts.reverse();
-        if !self.encoder.pages || self.flow != Flow::Stream || plan.refresh.is_some() {
+    pub(super) fn arrange(&mut self, plan: &UpdatePlan) {
+        if self.draft.parts.is_empty() {
             return;
         }
-        let [region] = self.regions.as_slice() else {
-            return;
-        };
-        if self.parts.is_empty() || !impact.video.is_empty() || !self.encoder.independent() {
+        self.draft.parts.reverse();
+        if !self.encoder.pages || self.flow == Flow::Feedback {
             return;
         }
-        let area: usize = self.parts.iter().map(|p| p.tile.area()).sum();
-        if area < plan.viewport.area().div_ceil(4) {
-            return;
-        }
-        self.generation = self.generation.wrapping_add(1);
-        let page = Page {
-            region: *region,
+        let region = self.regions.iter().copied().reduce(Rect::union).unwrap();
+        let preemptible = plan.refresh.is_none()
+            && self.encoder.video.is_some()
+            && !self.motion.repeating(region);
+        self.page = Some(Page {
+            region,
             part: 0,
-            limit,
-            datagram: plan.datagram.is_some(),
-            preemptible: self.encoder.video.is_some() && !self.motion.repeating(*region),
-        };
-        self.page = Some(page);
+            preemptible,
+        });
     }
 
     pub(super) fn desktop_limit(&self, plan: &UpdatePlan) -> usize {
@@ -176,40 +182,46 @@ impl Renderer {
         refresh.min(allowance.max(self.encoder.minimum_batch() + Page::HEADER))
     }
 
-    pub(super) fn scroll(
+    pub(super) fn translate(
         &mut self,
         plan: &UpdatePlan,
-        source: Region,
-        copy: CopyRect,
         impact: &mut Impact,
     ) -> io::Result<Option<u16>> {
+        let Ok(initial) = u16::try_from(self.draft.copies.len()) else {
+            return Ok(None);
+        };
         let limit = self.desktop_limit(plan);
-        self.tiles(source, limit)?;
-        self.parts.reverse();
-        FrameUpdate::rectangle(&mut self.output, copy.target, ENCODING_COPY_RECT);
-        self.output.put_u16(copy.source.x);
-        self.output.put_u16(copy.source.y);
-        let mut batch = self.batch_plan(plan, limit);
-        batch.route = Route::Datagram;
-        let count = self.write_parts(batch, Write::Scroll, impact)?;
-        if !self.parts.is_empty() {
-            self.parts.clear();
+        let header = FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
+        if 4 + usize::from(initial) * header > limit {
+            return Ok(None);
+        }
+        self.draft.parts.reverse();
+        for copy in &self.draft.copies {
+            FrameUpdate::rectangle(&mut self.output, copy.target, ENCODING_COPY_RECT);
+            self.output.put_u16(copy.source.x);
+            self.output.put_u16(copy.source.y);
+        }
+        let mut count = initial;
+        if !self.draft.parts.is_empty() {
+            let mut batch = self.batch_plan(plan, limit);
+            batch.route = Route::Independent;
+            count = self.write_parts(batch, initial)?;
+        }
+        if !self.draft.parts.is_empty() {
             self.output.truncate(4);
             return Ok(None);
         }
-        let image = source.image(&self.pixels)?;
-        self.delta.commit(source.rect, image, Some(copy));
-        if copy.video
-            && let Some(video) = &mut self.encoder.video
-        {
-            video.copied(copy.target);
+        for copy in self.draft.copies.drain(..) {
+            self.delta.apply_copy(&copy);
+            if copy.video
+                && let Some(video) = &mut self.encoder.video
+            {
+                video.schedule_repair(copy.target);
+            }
+            impact.changed.add(copy.target);
         }
-        impact.reads.add(copy.source);
-        impact.changed.add(copy.target);
-        let patches = self.delta.regions.iter().map(|r| r.translated(source.rect));
-        for rect in patches {
-            impact.changed.add(rect);
-        }
+        impact.content = Content::Copy;
+        self.commit(impact)?;
         Ok(Some(count))
     }
 
@@ -219,46 +231,65 @@ impl Renderer {
         damage: &DamageQueue,
         impact: &mut Impact,
     ) -> io::Result<u16> {
-        if self.parts.is_empty() {
-            return Ok(impact.video.len() as u16);
+        if self.draft.parts.is_empty() {
+            return Ok(0);
         }
-        let (kind, limit) = if let Some(page) = &self.page {
-            self.output.resize(4 + Page::HEADER, 0);
-            (Write::Page, page.limit)
-        } else {
-            (Write::Desktop, self.desktop_limit(plan))
-        };
-        let batch = self.batch_plan(plan, limit);
-        let count = self.write_parts(batch, kind, impact)?;
+        let limit = self.desktop_limit(plan);
+        let mut batch = self.batch_plan(plan, limit);
         if self.page.is_some() {
-            return self.stage(count, damage, impact);
+            self.output.resize(4 + Page::HEADER, 0);
+        } else if self.flow == Flow::Feedback {
+            batch.route = Route::Independent;
+        } else {
+            batch.limit = usize::MAX;
         }
-        if !self.parts.is_empty() {
-            damage.defer(self.parts.drain(..).rev().map(|part| part.rect()));
+        let count = self.write_parts(batch, 0)?;
+        if let Some(page) = self.page.take() {
+            return self.stage(page, count, damage, impact);
         }
-        Ok(count)
+        if self.draft.parts.is_empty() {
+            self.commit(impact)?;
+            return Ok(count);
+        }
+        if self.flow != Flow::Feedback {
+            return Err(io::Error::other("too many rectangles in one update"));
+        }
+        self.draft.clear();
+        damage.add(self.regions[0]);
+        Ok(0)
     }
 
-    fn stage(&mut self, count: u16, damage: &DamageQueue, impact: &mut Impact) -> io::Result<u16> {
-        let mut page = self.page.take().unwrap();
-        let done = self.parts.is_empty();
+    fn commit(&mut self, impact: &mut Impact) -> io::Result<()> {
+        for patch in self.draft.patches.drain(..) {
+            let rect = patch.tile.translated(patch.source.rect);
+            let image = patch.source.image(&self.pixels)?;
+            let source = Source::Desktop(patch.kind);
+            self.delta.remember(rect, image.rows(patch.tile), source);
+            impact.changed.add(rect);
+        }
+        Ok(())
+    }
+
+    fn stage(
+        &mut self,
+        mut page: Page,
+        count: u16,
+        damage: &DamageQueue,
+        impact: &mut Impact,
+    ) -> io::Result<u16> {
+        let done = self.draft.parts.is_empty();
         if count == 0 {
             return Err(io::Error::other("empty page fragment"));
         }
         if done {
-            let source = Region {
-                rect: page.region,
-                offset: 0,
-            };
-            let image = source.image(&self.pixels)?;
-            self.delta.commit(page.region, image, None);
-            for rect in &self.delta.regions {
-                impact.changed.add(rect.translated(page.region));
-            }
+            self.commit(impact)?;
         }
-        if done && page.part == 0 {
-            self.output.advance(Page::HEADER);
-            return Ok(count);
+        if page.part == 0 {
+            if done {
+                self.output.advance(Page::HEADER);
+                return Ok(count);
+            }
+            self.generation = self.generation.wrapping_add(1);
         }
         let prefix = 4 + FrameUpdate::RECTANGLE_HEADER_BYTES - size_of::<i32>();
         let mut header = &mut self.output[prefix..4 + Page::HEADER];
@@ -266,11 +297,10 @@ impl Renderer {
         header.put_u32(self.generation);
         header.put_u32(page.part);
         header.put_u8(u8::from(done));
-        let part = PagePart {
+        impact.content = Content::Page {
             generation: self.generation,
             last: done,
         };
-        impact.page = Some(part);
         if !done {
             page.part += 1;
             self.page = Some(page);
@@ -281,14 +311,14 @@ impl Renderer {
 
     fn batch_plan(&mut self, plan: &UpdatePlan, limit: usize) -> BatchPlan {
         let route = if plan.datagram.is_some() {
-            Route::Datagram
+            Route::Independent
         } else {
             Route::Ordered
         };
         let mut area = 0;
         let mut ui = 0;
         let mut estimate = 0;
-        for part in &self.parts {
+        for part in &self.draft.parts {
             let pixels = part.tile.area();
             area += pixels;
             estimate += match part.kind {
@@ -316,47 +346,48 @@ impl Renderer {
         }
     }
 
-    fn write_parts(
-        &mut self,
-        plan: BatchPlan,
-        kind: Write,
-        impact: &mut Impact,
-    ) -> io::Result<u16> {
+    fn write_parts(&mut self, plan: BatchPlan, mut sent: u16) -> io::Result<u16> {
+        let draft = &mut self.draft;
         let start = self.output.len();
         let mut pixels = 0;
-        let mut sent = impact.video.len() as u16 + u16::from(kind == Write::Scroll);
         let clock = Instant::now();
         let limit = plan.limit;
-        let available = u16::MAX - u16::from(kind == Write::Page);
+        let available = u16::MAX - u16::from(self.page.is_some());
         let mut batch = self.encoder.batch(plan);
-        while let Some(mut part) = self.parts.pop() {
+        while let Some(mut part) = draft.parts.pop() {
             if self.output.len() >= limit || sent == available {
-                self.parts.push(part);
+                draft.parts.push(part);
                 break;
             }
             let image = part.source.image(&self.pixels)?;
             let original = part.tile;
-            match part.write(image, &mut batch, &mut self.output, limit)? {
-                Encoded::Written => {}
+            let result = part.write(image, &mut batch, &mut self.output, limit)?;
+            let fidelity = match result {
+                Encoded::Written(fidelity) => fidelity,
+                Encoded::Full if sent == 0 && self.page.is_some() => {
+                    let (width, height) = batch.partition(original)?;
+                    draft.parts.extend(part.subdivide(width, height));
+                    continue;
+                }
                 Encoded::Full => {
-                    self.parts.push(part);
+                    draft.parts.push(part);
                     break;
                 }
                 Encoded::Split(width, height) => {
-                    self.parts.extend(part.subdivide(width, height));
+                    draft.parts.extend(part.subdivide(width, height));
                     continue;
                 }
-            }
+            };
             if original != part.tile {
                 let rest = original.without(part.tile);
-                self.parts.extend(rest.map(|tile| Part { tile, ..part }));
+                draft.parts.extend(rest.map(|tile| Part { tile, ..part }));
             }
-            let rect = part.rect();
-            if kind == Write::Desktop {
-                impact.changed.add(rect);
-                self.delta
-                    .remember(rect, image.rows(part.tile), Source::Desktop);
-            }
+            let patch = Part {
+                source: part.source,
+                tile: part.tile,
+                kind: fidelity,
+            };
+            draft.patches.push(patch);
             pixels += part.tile.area();
             sent += 1;
         }

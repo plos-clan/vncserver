@@ -5,17 +5,17 @@ use bytes::BytesMut;
 use std::io;
 use std::time::Instant;
 
-use super::areas::{Impact, Merge, VideoReference};
+use super::areas::{Areas, Content, Impact, Merge};
 use super::datagram::{self, Packetizer};
-use super::delivery::Flow;
-use super::delta::{Delta, Source};
+use super::delivery::{FRAME_BUDGET, Flow};
+use super::delta::{Changes, Delta, Scan, Source};
 use super::framebuffer::{Capture, DamageQueue};
 use super::motion::{CONTINUITY, Motion};
 use super::protocol::{ENCODING_DESKTOP_SIZE, FrameUpdate};
-use crate::encoding::{ENCODING_H264, Encoder, Picture, Surface, VideoBudget};
+use crate::encoding::{ENCODING_H264, Encoder, Picture, VideoBudget};
 use crate::rect::Rect;
 
-use desktop::{Page, Part, Region};
+use desktop::{Draft, Page, Region};
 pub(super) use schedule::Rendering;
 use schedule::UpdatePlan;
 
@@ -26,12 +26,12 @@ pub(super) struct Renderer {
     motion: Motion,
     pixels: Vec<u8>,
     regions: Vec<Rect>,
-    parts: Vec<Part>,
+    changes: Changes,
+    draft: Draft,
     page: Option<Page>,
     generation: u32,
     pub output: BytesMut,
     pub flow: Flow,
-    pub end_updates: u64,
     packetizer: Packetizer,
     pub transmission: Option<datagram::Frame>,
 }
@@ -45,12 +45,12 @@ impl Renderer {
             motion: Motion::default(),
             pixels: Vec::new(),
             regions: Vec::new(),
-            parts: Vec::new(),
+            changes: Changes::default(),
+            draft: Draft::default(),
             page: None,
             generation: 0,
             output: BytesMut::new(),
             flow: Flow::Direct,
-            end_updates: 0,
             packetizer: Packetizer::default(),
             transmission: None,
         };
@@ -74,13 +74,12 @@ impl Renderer {
         Ok(())
     }
 
-    fn recover(&mut self, lost: Impact, damage: &DamageQueue) {
+    fn recover(&mut self, lost: Areas, damage: &DamageQueue) {
         self.cancel_page(damage);
-        if let Some(video) = &mut self.encoder.video {
-            video.discard(lost.video.iter().map(|frame| frame.rect));
-        }
-        let affected = lost.changed.into_iter();
-        for region in affected.filter_map(|r| r.intersect(self.bounds)) {
+        for region in lost.into_iter().filter_map(|r| r.intersect(self.bounds)) {
+            if let Some(video) = &mut self.encoder.video {
+                video.invalidate(region);
+            }
             self.delta.forget(region);
             damage.add(region);
         }
@@ -92,7 +91,7 @@ impl Renderer {
         }
         self.bounds = bounds;
         self.page = None;
-        self.parts.clear();
+        self.draft.clear();
         self.motion = Motion::default();
         self.delta.invalidate();
         FrameUpdate::header(&mut self.output, 1);
@@ -101,8 +100,7 @@ impl Renderer {
 
     fn capture(&mut self, damage: &DamageQueue, plan: &UpdatePlan) -> Capture {
         if self.flow == Flow::Feedback {
-            self.cancel_page(damage);
-            return Capture::Pending;
+            return Capture::Feedback;
         }
         if let Some(page) = &self.page {
             if page.continues(plan, damage) {
@@ -123,8 +121,9 @@ impl Renderer {
                 if damage.supersedes(rect) {
                     return false;
                 }
-                self.delta.restore_video(rect);
-                damage.add(rect);
+                if self.delta.restore_detail(rect) {
+                    damage.add(rect);
+                }
                 true
             });
         }
@@ -149,14 +148,15 @@ impl Renderer {
         let Some(channel) = plan.datagram else {
             return Ok(());
         };
-        if Instant::now() >= channel.deadline {
+        if channel.expired() {
             self.output.clear();
-            self.recover(impact, damage);
+            self.recover(impact.changed, damage);
             return Ok(());
         }
-        self.transmission = self
+        let frame = self
             .packetizer
             .split(channel, impact, &mut self.output, self.flow)?;
+        self.transmission = Some(frame);
         Ok(())
     }
 
@@ -170,38 +170,67 @@ impl Renderer {
         if capture == Capture::Page {
             return self.desktop(plan, damage, impact);
         }
-        self.parts.clear();
+        let animation = self.compose(plan, capture)?;
+        if !self.draft.copies.is_empty() {
+            if let Some(count) = self.translate(plan, impact)? {
+                return Ok(count);
+            }
+            self.draft.clear();
+            if animation.is_none() {
+                self.compose(plan, Capture::Pending)?;
+            }
+        }
+        if let Some((source, bounds)) = animation {
+            if self.video(plan, source, bounds, impact)? {
+                return Ok(1);
+            }
+            self.tiles(source, self.desktop_limit(plan), false)?;
+        }
+        self.arrange(plan);
+        self.desktop(plan, damage, impact)
+    }
+
+    fn compose(
+        &mut self,
+        plan: &UpdatePlan,
+        capture: Capture,
+    ) -> io::Result<Option<(Region, Rect)>> {
         let live = matches!(capture, Capture::Fresh | Capture::Scroll) && plan.refresh.is_none();
         let copy = live && self.encoder.copy_rect && self.encoder.independent();
-        let limit = self.desktop_limit(plan);
+        let limit = match capture {
+            Capture::Feedback => self.encoder.refresh_limit(),
+            _ => self.desktop_limit(plan),
+        };
+        let deadline = Instant::now() + FRAME_BUDGET / 8;
+        let mut animation = None;
         let mut offset = 0;
         for i in 0..self.regions.len() {
             let rect = self.regions[i];
-            let region = Region { rect, offset };
+            let source = Region { rect, offset };
             offset += rect.area() * 4;
-            let image = region.image(&self.pixels)?;
-            let Some(bounds) = self.delta.scan(rect, image) else {
+            let scan = Scan {
+                delta: &self.delta,
+                image: source.image(&self.pixels)?,
+                region: rect,
+            };
+            let Some(bounds) = scan.detect(&mut self.changes) else {
                 continue;
             };
-            let repeated = live && self.motion.observe(bounds);
-            let moving = repeated || capture == Capture::Scroll;
-            let first = self.parts.is_empty() && impact.video.is_empty();
-            if copy
-                && first
-                && let Some(shift) = self.delta.scroll(rect, image, bounds)
-            {
-                if let Some(count) = self.scroll(plan, region, shift, impact)? {
-                    damage.defer(self.regions[i + 1..].iter().copied());
-                    return Ok(count);
-                }
-                self.delta.scan(rect, region.image(&self.pixels)?);
+            let moving = live && self.motion.observe(bounds);
+            let animate = moving || capture == Capture::Scroll;
+            if self.regions.len() == 1 && animate && self.encoder.video.is_some() {
+                animation = Some((source, bounds));
             }
-            if !moving || !self.video(plan, region, bounds, impact)? {
-                self.tiles(region, limit)?;
+            let attempt = copy && Instant::now() < deadline;
+            let translated = attempt && scan.translate(&mut self.changes, bounds, deadline);
+            if !translated || animation.is_some() {
+                scan.merge(&mut self.changes.original);
+            }
+            if translated || animation.is_none() {
+                self.tiles(source, limit, translated)?;
             }
         }
-        self.arrange(plan, impact, limit);
-        self.desktop(plan, damage, impact)
+        Ok(animation)
     }
 
     fn video(
@@ -215,9 +244,10 @@ impl Renderer {
         let Some(video) = &mut self.encoder.video else {
             return Ok(false);
         };
-        let Some(rect) = video.region(bounds, source.rect) else {
+        let Some(region) = video.region(bounds, source.rect) else {
             return Ok(false);
         };
+        let rect = region.rect;
         let area = rect.area();
         let target = plan.budget.map_or(refresh, |link| link.bytes);
         let limit = plan
@@ -228,19 +258,14 @@ impl Renderer {
             return Ok(false);
         }
         let image = source.image(&self.pixels)?;
-        let crop = rect.relative_to(source.rect);
-        let budget = VideoBudget {
-            target,
-            limit,
-            surface: Surface::sample(image, crop),
-            allow_key: !impact.has_keyframe(),
-        };
+        let crop = region.crop;
+        let budget = VideoBudget { target, limit };
         FrameUpdate::rectangle(&mut self.output, rect, ENCODING_H264);
-        let result = video.encode(rect, image, crop, budget, &mut self.output);
+        let result = video.encode(region, image, budget, &mut self.output);
         let key = match result {
             Ok(Picture::Keyframe) => true,
             Ok(Picture::Predicted) => false,
-            Ok(Picture::Deferred | Picture::Oversize) => {
+            Ok(Picture::Oversize) => {
                 self.output.truncate(start);
                 return Ok(false);
             }
@@ -255,7 +280,7 @@ impl Renderer {
         };
         self.delta.remember(rect, image.rows(crop), Source::Video);
         impact.changed.add(rect);
-        impact.video.push(VideoReference { rect, key });
+        impact.content = Content::Video { key };
         Ok(true)
     }
 }

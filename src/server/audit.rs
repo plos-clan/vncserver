@@ -77,8 +77,8 @@ impl Audit {
                 self.record("pixel_format", format_args!("value={format:?}"));
             }
             DisplayCommand::SetEncodings(encodings) => {
-                let count = encodings.len();
-                let shown = &encodings[..count.min(64)];
+                let count = encodings.count;
+                let shown = &encodings.sample;
                 let omitted = count - shown.len();
                 let fields = format_args!("count={count} values={shown:?} omitted={omitted}");
                 self.record("encodings", fields);

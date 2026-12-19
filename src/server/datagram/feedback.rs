@@ -2,7 +2,9 @@ use bytes::Buf;
 use std::time::Duration;
 
 pub(in crate::server) enum Command<'a> {
-    Probe,
+    Probe {
+        ready: bool,
+    },
     Status {
         history: &'a [u8],
         fence: u64,

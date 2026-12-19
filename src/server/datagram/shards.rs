@@ -1,11 +1,11 @@
+use super::media::Timing;
 use std::io;
-use std::time::Instant;
 
 use bytes::{BufMut, BytesMut};
 use reed_solomon_simd::ReedSolomonEncoder;
 
 use super::{BODY, Peer, Plan};
-use crate::server::areas::Impact;
+use crate::server::areas::{Content, Impact};
 use crate::server::delivery::Flow;
 
 const HEADER: usize = 26;
@@ -70,19 +70,21 @@ impl Packetizer {
         impact: Impact,
         data: &mut BytesMut,
         flow: Flow,
-    ) -> io::Result<Option<Frame>> {
+    ) -> io::Result<Frame> {
         let length = data.len();
         let count = length.div_ceil(FRAGMENT);
         let width = length.div_ceil(count).next_multiple_of(2);
-        let reference = !impact.reads.is_empty() || impact.page.is_some();
-        let key = impact.has_keyframe() || reference;
+        let key = !matches!(
+            impact.content,
+            Content::Still | Content::Video { key: false }
+        );
         let parity = plan.protection.parity(count, key);
         let wire_size = width + plan.protection.overhead;
         if count + parity > u16::MAX as usize {
-            return Ok(None);
+            return Err(io::ErrorKind::InvalidData.into());
         }
         if parity != 0 && !ReedSolomonEncoder::supports(count, parity) {
-            return Ok(None);
+            return Err(io::ErrorKind::InvalidData.into());
         }
         data.reserve((count + parity) * width - length);
         data.resize(count * width, 0);
@@ -90,9 +92,10 @@ impl Packetizer {
             self.protect(data, parity, width)
                 .map_err(io::Error::other)?;
         }
+        let timing = plan.timing((count + parity) * wire_size, &impact);
         let frame = Frame {
             impact,
-            captured: plan.captured,
+            timing,
             shards: std::mem::take(data),
             length,
             width,
@@ -100,7 +103,7 @@ impl Packetizer {
             parity,
             flow,
         };
-        Ok(Some(frame))
+        Ok(frame)
     }
 
     fn protect(
@@ -146,7 +149,7 @@ pub(super) struct Stamp {
 
 pub(in crate::server) struct Frame {
     pub(super) impact: Impact,
-    pub(super) captured: Instant,
+    pub(super) timing: Timing,
     pub(super) flow: Flow,
     pub(super) shards: BytesMut,
     length: usize,

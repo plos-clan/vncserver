@@ -93,21 +93,6 @@ impl Still {
         (28, Self::Zrle(Algorithm::Zstd)),
     ];
 
-    fn negotiate(encodings: &[i32]) -> (Self, Option<Algorithm>) {
-        let mut codecs = encodings.iter().filter_map(|id| {
-            Self::ENCODINGS
-                .iter()
-                .find(|(key, _)| key == id)
-                .map(|&(_, codec)| codec)
-        });
-        let primary = codecs.next().unwrap_or_default();
-        let alternative = codecs.find_map(|codec| match codec {
-            Self::Zrle(algorithm) => Some(algorithm),
-            _ => None,
-        });
-        (primary, alternative)
-    }
-
     fn id(self) -> i32 {
         let &(id, _) = Self::ENCODINGS
             .iter()
@@ -151,12 +136,10 @@ impl Options {
             Surface::Flat => 14,
             Surface::Text => 18,
         };
-        let tolerance: u8 = radius - quality;
-        let tolerance = if detail {
-            tolerance.div_ceil(2)
-        } else {
-            tolerance
-        };
+        if detail {
+            return Some((image, surface));
+        }
+        let tolerance = radius - quality;
         match shades.prepare(image, tolerance) {
             Some(pixels) => Some((pixels, surface)),
             None if kind == TileKind::Refined => Some((image, surface)),
@@ -229,6 +212,42 @@ impl Default for Options {
 }
 
 #[derive(Default)]
+pub(crate) struct Selection {
+    options: Options,
+    pages: bool,
+    copy_rect: bool,
+    video: bool,
+}
+
+impl FromIterator<i32> for Selection {
+    fn from_iter<I: IntoIterator<Item = i32>>(ids: I) -> Self {
+        let mut selected = Self::default();
+        let mut primary = None;
+        let options = &mut selected.options;
+        for id in ids {
+            if let Some(&(_, codec)) = Still::ENCODINGS.iter().find(|&&(code, _)| code == id) {
+                primary.get_or_insert(codec);
+                if let Still::Zrle(algorithm) = codec {
+                    options.alternate.get_or_insert(algorithm);
+                }
+                continue;
+            }
+            match id {
+                super::PAGE => selected.pages = true,
+                super::PLANAR => options.planar = true,
+                super::ENCODING_COPY_RECT => selected.copy_rect = true,
+                super::ENCODING_H264 => selected.video = true,
+                -32..=-23 => options.quality = Some((id + 32) as u8),
+                -256..=-247 => options.compression = (id + 256) as u8,
+                _ => {}
+            }
+        }
+        options.primary = primary.unwrap_or_default();
+        selected
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Encoder {
     pub(crate) video: Option<Video>,
     pub(crate) copy_rect: bool,
@@ -243,30 +262,18 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
-    pub fn configure(&mut self, format: Option<PixelFormat>, encodings: Option<&[i32]>) {
-        if let Some(format) = format {
-            self.options.format = format;
+    pub fn configure(&mut self, format: Option<PixelFormat>, selection: Option<Selection>) {
+        let format = format.unwrap_or(self.options.format);
+        if let Some(selected) = selection {
+            self.options = selected.options;
+            self.pages = selected.pages;
+            self.copy_rect = selected.copy_rect;
+            self.video = selected
+                .video
+                .then(|| Video::new(self.options.quality.unwrap_or(6)));
         }
-        let Some(encodings) = encodings else {
-            return;
-        };
-        self.pages = encodings.contains(&super::PAGE);
-        self.options.planar = encodings.contains(&super::PLANAR);
-        self.copy_rect = encodings.contains(&super::ENCODING_COPY_RECT);
-        (self.options.primary, self.options.alternate) = Still::negotiate(encodings);
-        self.options.quality = None;
-        self.options.compression = Options::default().compression;
-        for &encoding in encodings {
-            match encoding {
-                -32..=-23 => self.options.quality = Some((encoding + 32) as u8),
-                -256..=-247 => self.options.compression = (encoding + 256) as u8,
-                _ => {}
-            }
-        }
+        self.options.format = format;
         self.tight.reset = true;
-        self.video = encodings
-            .contains(&super::ENCODING_H264)
-            .then(|| Video::new(self.options.quality.unwrap_or(6)));
     }
 
     pub fn refresh_limit(&self) -> usize {
@@ -312,7 +319,7 @@ impl Encoder {
     }
 
     pub fn batch(&mut self, plan: BatchPlan) -> Batch<'_> {
-        if plan.route == Route::Datagram {
+        if plan.route == Route::Independent {
             self.tight.reset = true;
         }
         Batch {
@@ -325,7 +332,7 @@ impl Encoder {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
     Ordered,
-    Datagram,
+    Independent,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -334,8 +341,14 @@ pub(crate) enum TileKind {
     Refined,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Fidelity {
+    Exact,
+    Approximate,
+}
+
 pub(crate) enum Encoded {
-    Written,
+    Written(Fidelity),
     Split(u16, u16),
     Full,
 }
@@ -387,13 +400,21 @@ pub(crate) struct Batch<'a> {
 
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
-        if self.plan.route == Route::Datagram {
+        if self.plan.route == Route::Independent {
             self.encoder.tight.reset = true;
         }
     }
 }
 
 impl Batch<'_> {
+    pub fn partition(&self, tile: Rect) -> io::Result<(u16, u16)> {
+        let size = self.encoder.options.tile_size(tile, self.plan.limit);
+        if size == (tile.width, tile.height) {
+            return Err(io::Error::other("insufficient room for rectangle"));
+        }
+        Ok(size)
+    }
+
     pub fn fit(&self, mut tile: Rect, room: usize, retry: bool) -> Option<Rect> {
         let safe = room.saturating_sub(16) / 4;
         if tile.area() <= safe {
@@ -444,27 +465,45 @@ impl Batch<'_> {
         let compression = |codec| options.compression(codec, effort, surface);
         let limit = self.plan.limit;
         let remaining = limit.saturating_sub(start + 8);
+        let full = options.format == PixelFormat::RGBA32;
+        let original = if full {
+            Fidelity::Exact
+        } else {
+            Fidelity::Approximate
+        };
+        let mapped = !std::ptr::eq(pixels.data, image.data);
+        let mut fidelity = if mapped {
+            Fidelity::Approximate
+        } else {
+            original
+        };
         if self.plan.route == Route::Ordered
             && let Some((codec, room)) = options.zrle(surface, tile.area(), remaining)
             && encoder.zrle.prepare(pixels, &options.format, room)
         {
             output.put_i32(Still::Zrle(codec).id());
             encoder.zrle.write(compression(codec), output)?;
-            return Ok(Encoded::Written);
+            return Ok(Encoded::Written(fidelity));
         }
-        let planar = options.planar && options.format == PixelFormat::RGBA32;
-        let photo = surface == Surface::Photo && matches!(filter, Filter::Continuous);
+        let planar = options.planar && full && matches!(filter, Filter::Continuous);
+        let level = match surface {
+            Surface::Gradient if !matches!(self.plan.effort, Effort::Fastest) => Level::Fast,
+            _ => Level::Fastest,
+        };
         match options.primary {
             Still::Raw => {
                 output.put_i32(0);
                 options.format.translate_into(image.data, output);
             }
-            Still::Tight(Algorithm::Zstd) if planar && photo && pixels.correlated() => {
+            Still::Tight(Algorithm::Zstd) if planar && pixels.correlated() => {
                 output.put_i32(super::PLANAR);
-                encoder.planar.encode(pixels, output)?;
+                encoder.planar.encode(pixels, level, output)?;
             }
             Still::Tight(codec) => {
                 output.put_i32(options.primary.id());
+                if matches!(filter, Filter::Jpeg(_)) {
+                    fidelity = Fidelity::Approximate;
+                }
                 let format = Format::new(options.format, compression(codec), filter);
                 encoder.tight.encode(pixels, format, output)?;
             }
@@ -476,10 +515,11 @@ impl Batch<'_> {
             if start + raw > limit {
                 return Ok(Encoded::Full);
             }
+            fidelity = original;
             output.truncate(start);
             output.put_i32(Still::Raw.id());
             options.format.translate_into(image.data, output);
         }
-        Ok(Encoded::Written)
+        Ok(Encoded::Written(fidelity))
     }
 }

@@ -17,6 +17,7 @@ pub(super) use feedback::Command;
 pub(super) use media::{Media, Plan, Route as DeliveryRoute};
 pub(super) use shards::{Frame, Packetizer};
 
+pub(super) const OFFER_BYTES: usize = 33;
 pub(super) const ENCODING: i32 = i32::from_be_bytes(*b"VDG4");
 const NOISE: &str = "Noise_NN_25519_ChaChaPoly_SHA256";
 const MTU: usize = 1200;
@@ -74,17 +75,17 @@ impl Hub {
         }
     }
 
-    pub fn offer() -> io::Result<(HandshakeState, Bytes)> {
+    pub fn offer() -> io::Result<(HandshakeState, [u8; OFFER_BYTES])> {
         let params = NOISE.parse().map_err(io::Error::other)?;
         let mut state = Builder::new(params)
             .build_initiator()
             .map_err(io::Error::other)?;
-        let mut request = [0; 33];
+        let mut request = [0; OFFER_BYTES];
         request[0] = 250;
         state
             .write_message(&[], &mut request[1..])
             .map_err(io::Error::other)?;
-        Ok((state, Bytes::copy_from_slice(&request)))
+        Ok((state, request))
     }
 
     pub fn register(
