@@ -4,181 +4,59 @@ use std::time::{Duration, Instant};
 use bytes::{BufMut, BytesMut};
 
 use super::feedback::{Command, Recovery, Report};
+use super::meter::{Meter, Transmission};
+use super::pacing::{LinkClock, Pacing, Plan, Traffic};
 use super::shards::{Frame, Order, Protection, Stamp};
-use super::{MTU, Packet, Peer};
-use crate::server::areas::{Areas, Content, Impact, Merge};
-use crate::server::delivery::{Budget, FRAME_BUDGET, Flow, INITIAL_SEGMENTS};
-use crate::server::motion::CONTINUITY;
+use super::{Packet, Peer};
+use crate::encoding::VideoCost;
+use crate::server::areas::{Areas, Capture, Impact, Merge, Publication};
+use crate::server::delivery::{Budget, Delivery, Flow, INITIAL_SEGMENTS, SEND_INTERVAL};
 
 #[derive(Default)]
-struct Loss(f64);
+struct Loss {
+    rate: f64,
+    confirmed: Option<Instant>,
+}
 
 impl Loss {
     fn observe(&mut self, sample: f64, delivered: bool) {
         if delivered {
-            self.0 = self.0.midpoint(sample);
+            self.rate = self.rate.midpoint(sample);
         }
-        self.0 = self.0.max(sample);
+        self.rate = self.rate.max(sample);
+        if delivered && self.rate < 1.0 / 255.0 {
+            self.rate = 0.0;
+        }
     }
 
     fn odds(&self) -> f64 {
-        self.0 / (1.0 - self.0).max(0.5)
+        self.rate / (1.0 - self.rate).max(0.5)
     }
 
-    fn repeats(&mut self, frame: &Frame, holes: usize) -> usize {
-        let count = frame.count();
-        if holes != 0 {
-            let missing = (holes + frame.parity).min(count);
-            self.0 = self.0.max(missing as f64 / count as f64);
-        }
-        (self.odds() * holes as f64).ceil() as usize
+    fn protection(&self, peer: &Peer, rtt: Duration, now: Instant) -> Option<Protection> {
+        let reverse = peer.rx.loss();
+        let protect = rtt > SEND_INTERVAL && reverse > 0.0;
+        let recent = self.confirmed.is_some_and(|at| now < at + rtt * 2);
+        let odds = if protect && !recent && self.rate == 0.0 {
+            reverse.min(0.25)
+        } else {
+            self.odds()
+        };
+        Protection::new(peer, odds, protect)
     }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(in crate::server) enum Path {
+    #[default]
+    Ordered,
+    Limited(usize),
+    Media(Plan),
 }
 
 pub(in crate::server) enum Route {
-    Ordered,
+    Ready(Path),
     Draining(Instant),
-    Media,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::server) struct Plan {
-    pub budget: Budget,
-    pub key_bytes: usize,
-    pub page_bytes: usize,
-    clock: LinkClock,
-    pub(super) protection: Protection,
-}
-
-#[derive(Clone, Copy)]
-struct LinkClock {
-    captured: Instant,
-    rate: f64,
-    window: Duration,
-    burst_rate: f64,
-    recovery: Duration,
-}
-
-pub(super) struct Timing {
-    pub captured: Instant,
-    pub span: Duration,
-    pub expires: Instant,
-}
-
-impl LinkClock {
-    fn burst_window(self) -> Duration {
-        CONTINUITY + self.window * 2
-    }
-
-    fn plan(self, due: Instant, protection: Protection) -> Plan {
-        let queued = due.saturating_duration_since(self.captured);
-        let horizon = self.window.saturating_sub(queued).max(FRAME_BUDGET);
-        let burst = self.burst_window().saturating_sub(queued);
-        let available = self.burst_rate * burst.as_secs_f64();
-        let key_bytes = protection.payload(available as usize, true);
-        let wire = Budget::from_rate(self.rate, horizon);
-        let page_bytes = protection.payload(wire.burst(), true).min(key_bytes);
-        let budget = Budget {
-            bytes: protection.payload(wire.bytes, false).max(1),
-            capacity: protection.payload(wire.capacity, false).max(1),
-        };
-        Plan {
-            budget,
-            key_bytes,
-            page_bytes,
-            clock: self,
-            protection,
-        }
-    }
-}
-
-impl Plan {
-    pub fn expired(self) -> bool {
-        let elapsed = self.clock.captured.elapsed();
-        elapsed >= self.clock.window + self.clock.recovery
-    }
-
-    pub(super) fn timing(self, wire: usize, impact: &Impact) -> Timing {
-        let clock = self.clock;
-        let bulk = matches!(impact.content, Content::Page { .. } | Content::Video { .. });
-        let key = matches!(impact.content, Content::Video { key: true });
-        let large = wire as f64 > clock.rate * clock.window.as_secs_f64();
-        let (rate, allowance) = if key || bulk && large {
-            (clock.burst_rate, clock.burst_window())
-        } else {
-            (clock.rate, clock.window)
-        };
-        let span = Duration::from_secs_f64(wire as f64 / rate);
-        let mut recovery = clock.recovery;
-        if impact.dependent() {
-            recovery += clock.window;
-        }
-        if impact.content == Content::Copy && span < clock.window {
-            recovery += clock.recovery.saturating_sub(span);
-        }
-        let captured = clock.captured;
-        let expires = captured + allowance + recovery;
-        Timing {
-            captured,
-            span,
-            expires,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Pacing {
-    start: Instant,
-    spacing: Duration,
-}
-
-impl Pacing {
-    const BURST: usize = 2;
-
-    fn completion(self, count: usize) -> Instant {
-        let intervals = count.saturating_sub(Self::BURST);
-        self.start + self.spacing * intervals as u32
-    }
-
-    fn ready(self, now: Instant, count: usize) -> usize {
-        if now < self.start {
-            return 0;
-        }
-        let elapsed = (now - self.start).as_nanos();
-        let intervals = elapsed / self.spacing.as_nanos().max(1);
-        (intervals as usize + Self::BURST).min(count)
-    }
-}
-
-#[derive(Default)]
-struct Transmission {
-    first: Option<Instant>,
-    last_source: Option<Instant>,
-    source: usize,
-    parity: usize,
-    repairs: usize,
-}
-
-impl Transmission {
-    fn sample(&self, now: Instant, delay: Duration) -> Option<Sample> {
-        if self.repairs != 0 {
-            return None;
-        }
-        let sent = self.last_source?;
-        let elapsed = now.checked_duration_since(sent)?.checked_sub(delay)?;
-        let span = (sent - self.first?).max(FRAME_BUDGET);
-        Some(Sample {
-            sent,
-            elapsed,
-            rate: self.source as f64 / span.as_secs_f64(),
-        })
-    }
-}
-
-struct Sample {
-    sent: Instant,
-    elapsed: Duration,
-    rate: f64,
 }
 
 struct Flight {
@@ -191,19 +69,6 @@ struct Flight {
 }
 
 impl Flight {
-    fn start(&mut self, now: Instant, peer: &mut Peer, loss: f64) -> usize {
-        self.transmit(now, peer);
-        if self.frame.count() != 1 || loss <= 0.05 {
-            return 0;
-        }
-        let copies = 1 + usize::from(loss * loss > 0.025);
-        let bytes = (0..copies)
-            .map(|_| self.frame.send(0, self.stamp, peer))
-            .sum();
-        self.wire.repairs += bytes;
-        bytes
-    }
-
     fn retransmit(
         &mut self,
         peer: &mut Peer,
@@ -211,13 +76,13 @@ impl Flight {
         extra: usize,
         budget: usize,
     ) -> usize {
-        let all = indices.is_empty().then_some(0..self.frame.count());
+        let all = indices.is_empty().then_some(0..self.frame.layout.count);
         let holes = indices.iter().map(|&i| usize::from(u16::from_be_bytes(i)));
         let repeated = holes.clone().take(extra);
         let requested = all.into_iter().flatten().chain(holes).chain(repeated);
         let mut bytes = 0;
         for index in requested {
-            if bytes + self.frame.wire_size > budget {
+            if bytes + self.frame.layout.wire_size > budget {
                 break;
             }
             bytes += self.frame.send(index, self.stamp, peer);
@@ -227,10 +92,10 @@ impl Flight {
     }
 
     fn transmit(&mut self, now: Instant, peer: &mut Peer) -> Option<Instant> {
-        let count = self.frame.count();
+        let count = self.frame.layout.count;
         let ready = self.pacing.ready(now, count);
         let end = ready.clamp(self.next, self.next + Pacing::BURST * 4);
-        let sources = count - self.frame.parity;
+        let sources = count - self.frame.layout.parity;
         for index in self.next..end {
             let bytes = self.frame.send(index, self.stamp, peer);
             if bytes == 0 {
@@ -240,10 +105,7 @@ impl Flight {
                 self.wire.parity += bytes;
                 continue;
             }
-            let sent = Instant::now();
-            self.wire.first.get_or_insert(sent);
-            self.wire.last_source = Some(sent);
-            self.wire.source += bytes;
+            self.wire.record(bytes);
         }
         self.next = end;
         (end < count).then(|| self.pacing.completion(end + 1))
@@ -255,11 +117,8 @@ pub(in crate::server) struct Media {
     epoch: u64,
     sequence: u64,
     sent: VecDeque<Flight>,
-    rtt: Duration,
-    baseline: Duration,
+    meter: Meter,
     loss: Loss,
-    rate: f64,
-    adjusted: Instant,
     last_activity: Instant,
     due: Instant,
     resync: bool,
@@ -274,11 +133,8 @@ impl Default for Media {
             epoch: 0,
             sequence: 0,
             sent: VecDeque::new(),
-            rtt: FRAME_BUDGET,
-            baseline: Duration::MAX,
+            meter: Meter::default(),
             loss: Loss::default(),
-            rate: 0.0,
-            adjusted: now,
             last_activity: now,
             due: now,
             resync: false,
@@ -288,74 +144,168 @@ impl Default for Media {
 }
 
 impl Media {
-    const INITIAL_WINDOW: usize = INITIAL_SEGMENTS * MTU;
-
     pub fn register(&mut self, peer: Peer) {
         self.peer = Some(peer);
         self.last_activity = Instant::now();
     }
 
-    pub fn route(&self, independent: bool, drained: bool) -> Route {
-        let Some(peer) = self.peer.as_ref().filter(|_| independent) else {
-            return Route::Ordered;
+    pub fn route(&mut self, delivery: &Delivery, traffic: Traffic) -> Route {
+        let Some(peer) = &self.peer else {
+            return Route::Ready(Path::Ordered);
         };
-        match peer.deadline() {
-            Some(_) if drained => return Route::Media,
-            Some(until) => return Route::Draining(until),
-            None => {}
+        let Some(until) = peer.deadline() else {
+            return self.handover(delivery);
+        };
+        if self.sent.is_empty() && self.prefer_ordered(delivery, peer, traffic) {
+            return Route::Ready(Path::Ordered);
         }
-        let validated = peer.route.as_ref().and_then(|r| r.valid_until);
-        let probing = self.sequence == 0 && validated.is_none();
-        let until = self.last_activity + self.deadline();
-        if probing && Instant::now() < until {
-            Route::Draining(until)
+        if !delivery.drained() {
+            return Route::Draining(until);
+        }
+        let now = Instant::now();
+        let Some(protection) = self.loss.protection(peer, self.meter.rtt, now) else {
+            return Route::Ready(Path::Ordered);
+        };
+        if self.sequence == 0 && self.loss.rate == 0.0 {
+            self.meter.seed(delivery.startup_rate().unwrap_or_default());
+        }
+        let ordered = self.sent.is_empty();
+        let plan = self.clock(now).plan(self.due, protection, ordered);
+        Route::Ready(Path::Media(plan))
+    }
+
+    fn risk(&self, bytes: usize) -> f64 {
+        let reverse = self.peer.as_ref().map_or(0.0, |peer| peer.rx.loss());
+        let loss = reverse.max(self.loss.rate);
+        let packets = bytes.div_ceil(super::MTU).max(INITIAL_SEGMENTS);
+        1.0 - (1.0 - loss).powf(packets as f64)
+    }
+
+    fn handover(&self, delivery: &Delivery) -> Route {
+        let now = Instant::now();
+        let timeout = self.deadline();
+        if self.sequence == 0 {
+            let until = self.last_activity + timeout;
+            if now >= until {
+                return Route::Ready(Path::Ordered);
+            }
+            return match delivery.opening_window() {
+                Some(window) => Route::Ready(Path::Limited(window)),
+                None => Route::Draining(until),
+            };
+        }
+        let risk = self.risk(Meter::INITIAL_WINDOW);
+        if risk < 0.5 || delivery.low_delay() {
+            return Route::Ready(Path::Ordered);
+        }
+        let grace = timeout.mul_f64(1.0 + 3.0 * risk);
+        let until = self.last_activity + grace;
+        if now < until {
+            return Route::Draining(until);
+        }
+        Route::Ready(Path::Limited(Meter::INITIAL_WINDOW))
+    }
+
+    fn prefer_ordered(&self, delivery: &Delivery, peer: &Peer, traffic: Traffic) -> bool {
+        let (payload, work) = match traffic {
+            Traffic::Video(cost) => {
+                if delivery.headroom().is_some_and(|room| cost.bytes <= room) {
+                    return true;
+                }
+                (cost.bytes, cost.work)
+            }
+            Traffic::Interactive => (Meter::INITIAL_WINDOW, Duration::ZERO),
+            _ => (self.meter.demand.max(Meter::INITIAL_WINDOW), Duration::ZERO),
+        };
+        if traffic == Traffic::Repair && !delivery.low_delay() {
+            let recent = self
+                .loss
+                .confirmed
+                .is_some_and(|at| at.elapsed() < super::TIMEOUT);
+            let measured = self.meter.baseline != Duration::MAX;
+            let stable = self.loss.rate == 0.0 && self.meter.rate >= Meter::INITIAL_RATE;
+            if recent && measured && stable {
+                return false;
+            }
+        }
+        let Some(ordered) = delivery.completion(payload, work) else {
+            return false;
+        };
+        if traffic == Traffic::Interactive && ordered > SEND_INTERVAL {
+            return false;
+        }
+        let risk = self.risk(payload);
+        if risk >= 0.5 {
+            return false;
+        }
+        let active = self
+            .loss
+            .confirmed
+            .is_some_and(|at| at.elapsed() < self.deadline());
+        if self.meter.baseline == Duration::MAX {
+            return !active;
+        }
+        let now = Instant::now();
+        let Some(protection) = self.loss.protection(peer, self.meter.rtt, now) else {
+            return true;
+        };
+        let bulk = traffic != Traffic::Interactive;
+        let bytes = protection.layout(payload, bulk).wire_bytes;
+        let link = self.clock(now);
+        let (pacing, _) = link.transfer(bytes, traffic);
+        let queued = self.due.saturating_duration_since(now);
+        let media = self.meter.rtt / 2 + pacing + work.max(queued);
+        let retry = self.meter.rtt.mul_f64(risk);
+        let margin = SEND_INTERVAL / 4;
+        if active {
+            ordered + retry + margin < media
         } else {
-            Route::Ordered
+            ordered + retry <= media + margin
         }
     }
 
-    pub fn plan(&mut self, bytes: usize) -> Option<Plan> {
-        let peer = self.peer.as_ref()?;
-        if self.rate == 0.0 {
-            let initial = bytes.clamp(Self::INITIAL_WINDOW, Self::INITIAL_WINDOW * 2);
-            self.rate = initial as f64 / FRAME_BUDGET.as_secs_f64();
-        }
-        let protect = self.rtt > FRAME_BUDGET && peer.rx.loss() > 0.0;
-        let protection = Protection::new(peer, self.loss.odds(), protect)?;
-        let window = self.rtt.clamp(FRAME_BUDGET, FRAME_BUDGET * 3);
-        let probe = self.baseline.max(FRAME_BUDGET);
-        let base = Self::INITIAL_WINDOW as f64 / probe.as_secs_f64();
-        let clock = LinkClock {
-            captured: Instant::now(),
-            rate: self.rate,
-            window,
-            burst_rate: (self.rate * 1.5).max(base),
-            recovery: self.deadline(),
+    fn clock(&self, captured: Instant) -> LinkClock {
+        let window = self.meter.rtt.clamp(SEND_INTERVAL, SEND_INTERVAL * 3);
+        let probe = self.meter.baseline.max(SEND_INTERVAL);
+        let base = Meter::INITIAL_WINDOW as f64 / probe.as_secs_f64();
+        let rate = self.meter.rate;
+        let queued = self.meter.rtt.saturating_sub(self.meter.baseline);
+        let burst = if captured < self.meter.probe_after || queued > SEND_INTERVAL {
+            rate
+        } else {
+            rate * 1.5
         };
-        Some(clock.plan(self.due, protection))
-    }
-
-    fn minimum_rate() -> f64 {
-        MTU as f64 / FRAME_BUDGET.as_secs_f64()
+        LinkClock {
+            captured,
+            rate,
+            window,
+            burst_rate: burst.max(base),
+            recovery: self.deadline(),
+            processing: self.meter.processing,
+        }
     }
 
     fn deadline(&self) -> Duration {
         let loss = self.peer.as_ref().map_or(0.0, |peer| peer.rx.loss());
-        let rtt = self.rtt.max(self.baseline.min(FRAME_BUDGET * 2));
+        let rtt = self
+            .meter
+            .rtt
+            .max(self.meter.baseline.min(SEND_INTERVAL * 2));
         let reply = rtt.div_f64((1.0 - loss).max(0.25));
-        let timeout = rtt + reply + FRAME_BUDGET * 2;
-        timeout.min(FRAME_BUDGET * 12)
+        let timeout = rtt + reply + Duration::from_millis(80);
+        timeout.min(Duration::from_millis(480))
     }
 
     fn retry_index(&self) -> Option<usize> {
         let isolated = self.sent.len() == 1;
         let eligible = |flight: &Flight| {
             let frame = &flight.frame;
-            if frame.count() != 1 || flight.retry >= frame.timing.expires {
+            if frame.layout.count != 1 || flight.retry >= frame.timing.expires {
                 return false;
             }
-            let early = flight.retry < flight.pacing.start + self.rtt;
-            isolated || frame.flow == Flow::Feedback && early
+            let early = flight.retry < flight.pacing.start + self.meter.rtt;
+            let scheduled = frame.layout.needs_repeat(flight.wire.repairs);
+            isolated || scheduled || frame.flow == Flow::Feedback && early
         };
         self.sent
             .iter()
@@ -366,7 +316,7 @@ impl Media {
     }
 
     fn path_deadline(&self, flight: &Flight) -> Option<Instant> {
-        if flight.next < flight.frame.count() {
+        if flight.next < flight.frame.layout.count {
             return None;
         }
         let sent = flight
@@ -392,25 +342,63 @@ impl Media {
         deadlines.into_iter().flatten().min()
     }
 
-    pub fn expire(&mut self) -> Option<Areas> {
+    pub fn expire(&mut self, output: &mut BytesMut, limit: usize) -> Option<Areas> {
         let now = Instant::now();
         let oldest = self.sent.front()?;
         let stalled = self.path_deadline(oldest).is_some_and(|until| now >= until);
-        if stalled && !self.resync {
-            let grace = now + self.deadline();
-            let peer = self.peer.as_mut()?;
-            let route = peer.route.as_ref()?;
-            let until = route.valid_until.map(|expiry| expiry.min(grace));
-            peer.challenge(route.remote, until);
-            self.last_activity = now;
-        }
-        if !self.resync && now < oldest.frame.timing.expires {
+        let expired = now >= oldest.frame.timing.expires;
+        if !self.resync && !stalled && !expired {
             self.retry_single(now);
             return None;
         }
-        self.rate = (self.rate * 0.75).max(Self::minimum_rate());
-        self.adjusted = now;
+        if stalled && !self.resync {
+            self.revalidate(now);
+            self.meter.limit(Meter::INITIAL_RATE, now);
+        }
+        if !self.resync && self.replay(output, limit) {
+            self.discard();
+            return None;
+        }
+        self.meter.limit(self.meter.rate * 0.75, now);
         self.discard()
+    }
+
+    fn revalidate(&mut self, now: Instant) {
+        self.last_activity = now;
+        let Some(peer) = &mut self.peer else { return };
+        if let Some(route) = &peer.route {
+            peer.challenge(route.remote, None);
+        }
+    }
+
+    fn replay(&self, output: &mut BytesMut, limit: usize) -> bool {
+        let first = self.meter.confirmed + 1;
+        let Ok(count) = u16::try_from(self.sent.len()) else {
+            return false;
+        };
+        let mut bytes = 19;
+        for (i, flight) in self.sent.iter().enumerate() {
+            let frame = &flight.frame;
+            let stamp = flight.stamp;
+            if stamp.epoch != self.epoch || stamp.sequence != first + i as u64 {
+                return false;
+            }
+            bytes += frame.length + 4;
+            if !frame.impact.replayable() || bytes > limit {
+                return false;
+            }
+        }
+        output.reserve(bytes);
+        output.put_u8(251);
+        output.put_u64(self.epoch);
+        output.put_u64(first);
+        output.put_u16(count);
+        for flight in &self.sent {
+            let frame = &flight.frame;
+            output.put_u32(frame.length as u32);
+            output.extend_from_slice(&frame.shards[..frame.length]);
+        }
+        true
     }
 
     fn retry_single(&mut self, now: Instant) {
@@ -424,19 +412,21 @@ impl Media {
         if flight.retry > now {
             return;
         }
-        if now + self.rtt / 2 >= flight.frame.timing.expires {
+        if now + self.meter.rtt / 2 >= flight.frame.timing.expires {
             flight.retry = flight.frame.timing.expires;
             return;
         }
-        let age = now.saturating_duration_since(flight.pacing.start);
-        let wait = if flight.frame.flow == Flow::Feedback && self.loss.0 > 0.05 {
-            age.max(FRAME_BUDGET / 8)
-        } else {
-            age.max(self.rtt / 2).max(FRAME_BUDGET)
-        };
-        flight.retry = now + wait;
         let bytes = flight.frame.send(0, flight.stamp, peer);
         flight.wire.repairs += bytes;
+        let age = now.saturating_duration_since(flight.pacing.start);
+        let repeat = flight.frame.layout.needs_repeat(flight.wire.repairs);
+        let feedback = flight.frame.flow == Flow::Feedback && self.loss.rate > 0.05;
+        let wait = if repeat || feedback {
+            age.max(SEND_INTERVAL / 8)
+        } else {
+            age.max(self.meter.rtt / 2).max(SEND_INTERVAL)
+        };
+        flight.retry = now + wait;
         self.charge(bytes);
     }
 
@@ -459,12 +449,14 @@ impl Media {
 
     pub fn desktop(&mut self) -> Option<Areas> {
         self.epoch += 1;
+        self.meter.advance();
         self.discard()
     }
 
     pub fn enqueue(&mut self, frame: Frame, next: &mut BytesMut) {
         let covered = |old: &Flight| frame.impact.replaces(&old.frame.impact);
-        if !self.sent.is_empty() && self.sent.iter().all(covered) {
+        let replace = frame.flow != Flow::Feedback && !self.sent.is_empty();
+        if replace && self.sent.iter().all(covered) {
             self.discard();
         }
         *next = std::mem::take(&mut self.spare);
@@ -482,29 +474,21 @@ impl Media {
         };
         let now = Instant::now();
         let mut flight = self.schedule(frame, stamp, now);
-        let completion = flight.pacing.completion(flight.frame.count());
-        if completion + self.rtt / 2 >= flight.frame.timing.expires {
+        let completion = flight.pacing.completion(flight.frame.layout.count);
+        if completion + self.meter.rtt / 2 >= flight.frame.timing.expires {
             self.resync = true;
         } else if let Some(peer) = &mut self.peer {
-            let loss = match flight.frame.flow {
-                Flow::Feedback => self.loss.0.max(peer.rx.loss()),
-                _ => self.loss.0,
-            };
-            let repeated = flight.start(now, peer, loss);
-            if repeated > 0 {
-                self.charge(repeated);
-            }
+            flight.transmit(now, peer);
         }
         self.sent.push_back(flight);
     }
 
     fn feedback_order(&self, impact: &Impact) -> Order {
-        let conflicts = self.sent.iter().any(|flight| {
-            let prior = &flight.frame.impact;
-            !matches!(prior.content, Content::Video { .. })
-                || prior.changed.overlaps(&impact.changed)
-        });
-        if impact.content != Content::Still || conflicts {
+        let conflicts = self
+            .sent
+            .iter()
+            .any(|flight| !flight.frame.impact.allows_preview(impact));
+        if impact.dependent() || impact.video.is_some() || conflicts {
             Order::Sequential
         } else {
             Order::Feedback
@@ -512,13 +496,12 @@ impl Media {
     }
 
     fn schedule(&mut self, frame: Frame, stamp: Stamp, now: Instant) -> Flight {
-        let count = frame.count();
-        let bytes = count * frame.wire_size;
+        let count = frame.layout.count;
         let priority = count == 1 || frame.flow == Flow::Feedback;
         let start = if priority { now } else { self.due.max(now) };
         let span = frame.timing.span;
         if priority {
-            self.charge(bytes);
+            self.charge(count * frame.layout.wire_size);
         } else {
             self.due = start + span;
         }
@@ -528,8 +511,9 @@ impl Media {
         };
         let retry = match frame.flow {
             _ if count > 1 => pacing.completion(count),
-            Flow::Feedback if self.loss.0 > 0.05 => now + FRAME_BUDGET / 8,
-            _ => now + FRAME_BUDGET / 2,
+            Flow::Feedback if self.loss.rate > 0.05 => now + SEND_INTERVAL / 8,
+            _ if frame.layout.needs_repeat(0) => now + SEND_INTERVAL / 4,
+            _ => now + SEND_INTERVAL / 2,
         };
         Flight {
             next: 0,
@@ -541,16 +525,55 @@ impl Media {
         }
     }
 
+    pub fn responsive(&self) -> bool {
+        self.loss.rate == 0.0 && self.due <= Instant::now() && self.meter.responsive()
+    }
+
+    pub fn feedback_window(&self) -> usize {
+        let busy = self.sent.iter().any(|f| f.frame.flow == Flow::Feedback);
+        if busy { 0 } else { super::shards::FRAGMENT }
+    }
+
+    pub fn can_pipeline(&self, cost: VideoCost) -> bool {
+        if self.resync || self.sent.len() != 1 || self.loss.rate > 0.0 {
+            return false;
+        }
+        let flight = &self.sent[0];
+        let frame = &flight.frame;
+        if frame.impact.video.is_none() || flight.wire.repairs > 0 {
+            return false;
+        }
+        if flight.next < frame.layout.count || self.meter.confirmed == 0 {
+            return false;
+        }
+        let window = self.meter.rtt + self.meter.processing;
+        let queued = self.meter.rtt.saturating_sub(self.meter.baseline);
+        let stable = queued < self.meter.rtt / 2 && self.meter.baseline != Duration::MAX;
+        let transmission = Duration::from_secs_f64(cost.bytes as f64 / self.meter.rate);
+        stable && transmission + cost.work >= window
+    }
+
     pub fn pending(&self) -> bool {
         if self.sent.is_empty() {
             return false;
         }
-        let lifetime = self.deadline();
-        let mut remaining = Budget::from_rate(self.rate, lifetime).capacity;
+        let repairing = self.sent.iter().any(|flight| {
+            let update = flight.frame.impact.publication;
+            match update {
+                Publication::Page { scope, .. } => scope.capture == Capture::Repair,
+                _ => false,
+            }
+        });
+        let lifetime = if repairing {
+            self.meter.rtt + SEND_INTERVAL
+        } else {
+            self.deadline()
+        };
+        let mut remaining = Budget::from_rate(self.meter.rate, lifetime).capacity;
         let oldest = self.sent[0].frame.timing.captured;
         let mut depth = Duration::ZERO;
         for flight in &self.sent {
-            if flight.next < flight.frame.count() {
+            if flight.next < flight.frame.layout.count {
                 return true;
             }
             let wire = &flight.wire;
@@ -559,28 +582,28 @@ impl Media {
                 return true;
             }
             remaining -= sent;
-            if flight.frame.impact.content == Content::Copy {
-                depth += FRAME_BUDGET;
+            if !flight.frame.impact.reads.is_empty() {
+                depth += SEND_INTERVAL;
             }
         }
-        depth > lifetime && oldest.elapsed() > self.rtt + FRAME_BUDGET
+        depth > lifetime && oldest.elapsed() > self.meter.rtt + SEND_INTERVAL
     }
 
     pub fn transmit(&mut self) -> Option<Instant> {
-        let expiry = self.expiry()?;
+        let expiry = self.sent.front()?.frame.timing.expires;
         let peer = self.peer.as_mut()?;
         if peer.deadline().is_none() {
             self.resync = true;
             return None;
         }
         let now = Instant::now();
-        if now >= expiry {
+        if self.resync || now >= expiry {
             return None;
         }
         self.sent
             .iter_mut()
             .rev()
-            .filter(|f| f.next < f.frame.count())
+            .filter(|f| f.next < f.frame.layout.count)
             .filter_map(|f| f.transmit(now, peer))
             .min()
             .map(|due| due.min(expiry))
@@ -634,7 +657,7 @@ impl Media {
         };
         let blocked = self.pending();
         self.loss.observe(f64::from(loss) / 255.0, true);
-        self.acknowledge(index, None);
+        self.acknowledge(index);
         blocked && !self.pending()
     }
 
@@ -644,9 +667,10 @@ impl Media {
             self.loss.observe(report.loss, delivered.is_some());
         }
         if let Some(index) = delivered {
-            let timing = (index == 0 && newest).then_some(report.delay);
-            self.acknowledge(index, timing);
+            self.acknowledge(index);
         }
+        self.meter
+            .observe(report, self.sent.is_empty(), self.loss.rate);
         match report.recovery {
             Recovery::Receiving { sequence, spacing } if newest => {
                 self.progress(sequence, spacing);
@@ -660,20 +684,23 @@ impl Media {
         }
     }
 
-    fn acknowledge(&mut self, index: usize, delay: Option<Duration>) {
+    fn acknowledge(&mut self, index: usize) {
         let now = Instant::now();
         self.last_activity = now;
+        self.loss.confirmed = Some(now);
         if let Some(peer) = &mut self.peer
             && let Some(route) = &mut peer.route
             && route.valid_until.is_some_and(|expiry| now < expiry)
         {
             route.valid_until = Some(now + super::TIMEOUT);
         }
-        let sample = delay.and_then(|wait| self.sent[index].wire.sample(now, wait));
+
         for flight in self.sent.drain(..=index) {
+            self.meter.retire(flight.stamp.sequence, flight.wire);
             let frame = flight.frame;
-            if flight.next < frame.count() {
-                let saved = flight.pacing.spacing * (frame.count() - flight.next) as u32;
+            if flight.next < frame.layout.count {
+                let unsent = frame.layout.count - flight.next;
+                let saved = flight.pacing.spacing * unsent as u32;
                 self.due = self.due.checked_sub(saved).unwrap_or(now).max(now);
             }
             if frame.shards.capacity() >= self.spare.capacity() {
@@ -683,9 +710,6 @@ impl Media {
         }
         if self.sent.is_empty() {
             self.resync = false;
-        }
-        if let Some(sample) = sample {
-            self.measure(sample);
         }
     }
 
@@ -698,58 +722,23 @@ impl Media {
         }
         let now = Instant::now();
         self.last_activity = now;
-        let count = flight.frame.count();
+        let count = flight.frame.layout.count;
         let pacing = &mut flight.pacing;
-        if flight.next == count || pacing.spacing * count as u32 <= self.rtt {
+        if flight.next == count || pacing.spacing * count as u32 <= self.meter.rtt {
             return;
         }
-        let bytes = flight.frame.wire_size as f64;
-        let interval = spacing.min(FRAME_BUDGET).max(pacing.spacing);
-        let sample = bytes / interval.as_secs_f64().max(f64::EPSILON);
-        self.rate = self.rate.min(sample).max(Self::minimum_rate());
+        let interval = spacing.min(SEND_INTERVAL);
         if interval <= pacing.spacing + pacing.spacing / 4 {
             return;
         }
-        self.adjusted = now;
+        let bytes = flight.frame.layout.wire_size as f64;
+        self.meter.limit(bytes / interval.as_secs_f64(), now);
         let sent = flight.next.saturating_sub(Pacing::BURST);
         pacing.start = now - interval * sent as u32;
         pacing.spacing = interval;
         self.due = pacing.completion(count);
         flight.retry = self.due;
-        self.resync |= self.due + self.rtt / 2 >= flight.frame.timing.expires;
-    }
-
-    fn measure(&mut self, timing: Sample) {
-        let Sample {
-            sent,
-            elapsed,
-            rate,
-        } = timing;
-        let sample = elapsed.clamp(Duration::from_millis(1), FRAME_BUDGET * 6);
-        let loaded = rate > self.rate / 2.0;
-        let idle = self.sent.is_empty() && !loaded;
-        if idle && sample.saturating_sub(self.baseline) > FRAME_BUDGET {
-            self.baseline = sample;
-            self.rtt = sample;
-            return;
-        }
-        self.baseline = Budget::baseline(self.baseline, sample);
-        let queued = self.rtt.saturating_sub(self.baseline);
-        let clear = sample <= self.baseline + FRAME_BUDGET;
-        let rising = sample > self.rtt + FRAME_BUDGET / 4;
-        self.rtt = (self.rtt * 7 + sample) / 8;
-        if sent < self.adjusted || !loaded {
-            return;
-        }
-        if queued > FRAME_BUDGET && rising {
-            self.rate = (self.rate * 0.85).max(Self::minimum_rate());
-        } else if clear {
-            let headroom = 1.0 - queued.div_duration_f64(FRAME_BUDGET);
-            self.rate += headroom.max(0.0) * MTU as f64 / sample.as_secs_f64();
-        } else {
-            return;
-        }
-        self.adjusted = Instant::now();
+        self.resync |= self.due + self.meter.rtt / 2 >= flight.frame.timing.expires;
     }
 
     fn repair(&mut self, sequence: u64, indices: &[[u8; 2]]) {
@@ -762,30 +751,49 @@ impl Media {
         let flight = &mut self.sent[index];
         let now = Instant::now();
         self.last_activity = now;
-        if now < flight.retry || flight.next < flight.frame.count() {
+        if now < flight.retry || flight.next < flight.frame.layout.count {
             return;
         }
-        let arrival = now + self.rtt / 2;
+        let arrival = now + self.meter.rtt / 2;
         let remaining = flight
             .frame
             .timing
             .expires
             .saturating_duration_since(arrival);
-        let available = remaining.min(FRAME_BUDGET);
-        let budget = (self.rate * available.as_secs_f64()) as usize;
-        if budget < flight.frame.wire_size {
+        let available = remaining.min(SEND_INTERVAL);
+        let budget = (self.meter.rate * available.as_secs_f64()) as usize;
+        if budget < flight.frame.layout.wire_size {
             return;
         }
-        let extra = self.loss.repeats(&flight.frame, indices.len());
+        let extra = (self.loss.odds() * indices.len() as f64).ceil() as usize;
         let bytes = flight.retransmit(peer, indices, extra, budget);
-        flight.retry = Instant::now() + self.rtt / 2;
+        flight.retry = Instant::now() + self.meter.rtt / 2;
         self.charge(bytes);
     }
 
     fn charge(&mut self, bytes: usize) {
         let now = Instant::now();
-        let cost = Duration::from_secs_f64(bytes as f64 / self.rate);
-        let limit = self.due.max(now + FRAME_BUDGET);
+        let cost = Duration::from_secs_f64(bytes as f64 / self.meter.rate);
+        let limit = self.due.max(now + SEND_INTERVAL);
         self.due = (self.due.max(now) + cost).min(limit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::delivery::Transport;
+
+    #[test]
+    fn unverified_media_never_caps_the_established_tcp_path() {
+        let mut media = Media::default();
+        let mut delivery = Delivery::new(1400);
+        let route = media.handover(&delivery);
+        assert!(matches!(route, Route::Draining(_)));
+        let end = delivery.checkpoint(Flow::Direct, 0, Instant::now());
+        delivery.acknowledge(end, Transport::default);
+        media.last_activity = Instant::now() - media.deadline();
+        let route = media.handover(&delivery);
+        assert!(matches!(route, Route::Ready(Path::Ordered)));
     }
 }

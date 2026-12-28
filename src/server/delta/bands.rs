@@ -43,9 +43,10 @@ impl Strip<'_> {
         let from = i32::from(self.target.x - self.source.x) + center as i32 + shift;
         let last = i32::from(self.source.width) - ANCHOR as i32;
         if shift != 0 && (0..=last).contains(&from) {
-            let predicted = self.verify(center, from as usize);
-            if predicted.is_some() {
-                return predicted;
+            let guess = self.verify(center, from as usize);
+            let sufficient = |c: &CopyRect| c.target.width > self.target.width / 2;
+            if guess.as_ref().is_some_and(sufficient) {
+                return guess;
             }
         }
         let (x, y) = self.anchor()?;
@@ -60,7 +61,7 @@ impl Strip<'_> {
             block
                 .iter()
                 .zip(pattern)
-                .all(|(old, &pixel)| old.matches(pixel))
+                .all(|(old, &pixel)| old.reusable(pixel))
         };
         let (column, _) = candidates
             .filter(|(i, _)| !aligned || *i != origin)
@@ -79,9 +80,7 @@ impl Strip<'_> {
         for (row, old) in rows.zip(reference).take(usize::from(self.target.height)) {
             let pixels = &row[x - left..x + right];
             let source = &old[column - left..column + right];
-            let equal = |(p, r): &(&[u8; 4], &ReferencePixel)| {
-                r.0 & ReferencePixel::VIDEO == 0 && r.matches(**p)
-            };
+            let equal = |(p, r): &(&[u8; 4], &ReferencePixel)| r.reusable(**p);
             let pairs = pixels.iter().zip(source);
             right = pairs.clone().skip(left).take_while(equal).count();
             if right < ANCHOR {
@@ -96,7 +95,6 @@ impl Strip<'_> {
         Some(CopyRect {
             source: Rect::new(from, self.source.y, width, height),
             target: Rect::new(to, self.target.y, width, height),
-            video: false,
         })
     }
 }
@@ -107,7 +105,7 @@ impl Scan<'_> {
             return None;
         }
         let crop = target.relative_to(self.region);
-        let pitch = usize::from(self.region.width);
+        let pitch = self.image.pitch;
         let stride = usize::from(self.delta.bounds.width);
         let start = usize::from(crop.y) * pitch + usize::from(crop.x);
         let offset = usize::from(source.y) * stride + usize::from(source.x);
@@ -136,7 +134,7 @@ impl Scan<'_> {
         }
         let source = |band: Rect| Rect::new(bounds.x, band.y, bounds.width, band.height);
         let sample = bands.clone().max_by_key(|band| band.area()).unwrap();
-        let direction = self.strip(sample, source(sample), 0);
+        let mut direction = self.strip(sample, source(sample), 0);
         let displacement = |c: &CopyRect| i32::from(c.source.x) - i32::from(c.target.x);
         let mut shift = direction.as_ref().map_or(0, displacement);
         let reverse = shift < 0;
@@ -152,13 +150,16 @@ impl Scan<'_> {
         let mut saved = 0;
         let mut total = 0;
         while let Some(band) = current {
-            if Instant::now() >= deadline {
-                changes.copies.clear();
-                break;
-            }
             current = next();
             total += band.area();
-            let Some(copy) = self.strip(band, source(band), shift) else {
+            let candidate = if band == sample {
+                direction.take()
+            } else if Instant::now() < deadline {
+                self.strip(band, source(band), shift)
+            } else {
+                None
+            };
+            let Some(copy) = candidate else {
                 changes.patches.push(band.relative_to(self.region));
                 continue;
             };

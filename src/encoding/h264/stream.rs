@@ -1,135 +1,194 @@
-use std::io::{self, Result};
-
 use bytes::{BufMut, BytesMut};
-use openh264::OpenH264API;
-use openh264::encoder::{Complexity, Encoder, EncoderConfig, FrameType, Profile, QpRange};
-use openh264::encoder::{RateControlMode, UsageType, VuiConfig};
-use openh264::formats::YUVSlices;
-use openh264_sys2::{ENCODER_OPTION_DELIVERY_STATUS, SDeliveryStatus};
+use openh264_sys2::source::APILoader;
+use openh264_sys2::*;
+use std::io::{Error, Result};
+use std::ptr::{self, NonNull};
+use std::slice;
 
-use crate::encoding::Surface;
+use super::VideoBudget;
+use super::i420::Samples;
 
-pub(crate) struct VideoBudget {
-    pub target: usize,
-    pub limit: usize,
+pub(crate) struct Stream {
+    frame: Box<SFrameBSInfo>,
+    pub(super) threads: u16,
+    handle: NonNull<ISVCEncoder>,
 }
 
-impl VideoBudget {
-    fn quantization(&self, area: usize, ceiling: u8) -> QpRange {
-        let density = area as f64 / self.target.max(1) as f64;
-        let predicted = 22.0 + 5.0 * (density / 7.0).log2();
-        let intra = area as f64 / self.limit.max(1) as f64;
-        let first = 30.0 + 5.0 * (intra / 12.0).log2();
-        let minimum = (first.ceil() as u8).clamp(ceiling - 14, ceiling);
-        let maximum = (predicted.round() as u8 + 4).clamp(minimum, ceiling);
-        QpRange::new(minimum, maximum)
+unsafe impl Send for Stream {}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe { APILoader::WelsDestroySVCEncoder(self.handle.as_ptr()) }
     }
-}
-
-pub(crate) enum Picture {
-    Keyframe,
-    Predicted,
-    Oversize,
-}
-
-pub(super) struct Stream {
-    codec: Encoder,
-    previous: usize,
 }
 
 impl Stream {
-    fn new(qp: QpRange, surface: Surface) -> Result<Self> {
-        let screen = surface != Surface::Photo;
-        let usage = if screen {
-            UsageType::ScreenContentRealTime
-        } else {
-            UsageType::CameraVideoRealTime
+    pub(super) fn new(yuv: &Samples, rate: &VideoBudget, max_qp: u8) -> Result<Self> {
+        let mut raw = ptr::null_mut();
+        let status = unsafe { APILoader::WelsCreateSVCEncoder(&mut raw) };
+        if status != 0 {
+            return Err(Error::other("OpenH264 allocation failed"));
+        }
+        let handle = NonNull::new(raw).ok_or_else(|| Error::other("missing encoder"))?;
+        let mut stream = Self {
+            handle,
+            frame: Box::default(),
+            threads: rate.threads,
         };
-        let config = EncoderConfig::new()
-            .usage_type(usage)
-            .profile(Profile::Baseline)
-            .complexity(Complexity::Low)
-            .scene_change_detect(screen)
-            .adaptive_quantization(false)
-            .background_detection(false)
-            .rate_control_mode(RateControlMode::Bufferbased)
-            .skip_frames(false)
-            .qp(qp)
-            .num_threads(1)
-            .vui(VuiConfig::bt601());
-        let codec = Encoder::with_api_config(OpenH264API::from_source(), config)
-            .map_err(io::Error::other)?;
-        Ok(Self { codec, previous: 0 })
-    }
-}
-
-pub(super) struct Frame<'a> {
-    pub samples: YUVSlices<'a>,
-    pub budget: VideoBudget,
-    pub output: &'a mut BytesMut,
-}
-
-impl Frame<'_> {
-    pub fn start(
-        mut self,
-        area: usize,
-        surface: Surface,
-        ceiling: u8,
-    ) -> Result<(Box<Stream>, Picture)> {
-        let qp = self.budget.quantization(area, ceiling);
-        let mut stream = Box::new(Stream::new(qp, surface)?);
-        let mut picture = self.write(&mut stream)?;
-        if !matches!(picture, Picture::Oversize) {
-            return Ok((stream, picture));
+        let api = unsafe { &**raw };
+        let mut config = SEncParamExt::default();
+        let status = unsafe { api.GetDefaultParams.unwrap()(raw, &mut config) };
+        if status != 0 {
+            return Err(Error::other("OpenH264 defaults failed"));
         }
-        let room = self.budget.limit.saturating_sub(self.output.len() + 8);
-        if stream.previous <= room.saturating_mul(2) {
-            *stream = Stream::new(QpRange::new(ceiling, ceiling), surface)?;
-            picture = self.write(&mut stream)?;
+        let mut level = WELS_LOG_ERROR;
+        stream.option(ENCODER_OPTION_TRACE_LEVEL, &mut level)?;
+        rate.configure(&mut config, yuv, max_qp);
+        let status = unsafe { api.InitializeExt.unwrap()(raw, &config) };
+        if status != 0 {
+            return Err(Error::other("OpenH264 initialization failed"));
         }
-        Ok((stream, picture))
+        Ok(stream)
     }
 
-    pub fn resume(mut self, mut stream: Box<Stream>) -> Result<(Box<Stream>, Picture)> {
-        let mut status = SDeliveryStatus {
-            bDeliveryFlag: stream.previous <= self.budget.target,
+    fn option<T>(&mut self, key: ENCODER_OPTION, value: &mut T) -> Result<()> {
+        let raw = self.handle.as_ptr();
+        let data = ptr::from_mut(value).cast();
+        let status = unsafe { (**raw).SetOption.unwrap()(raw, key, data) };
+        if status != 0 {
+            return Err(Error::other("OpenH264 rejected encoder option"));
+        }
+        Ok(())
+    }
+
+    pub fn feedback(&mut self, delivered: bool) -> Result<()> {
+        let mut feedback = SDeliveryStatus {
+            bDeliveryFlag: delivered,
             ..Default::default()
         };
-        let option = ENCODER_OPTION_DELIVERY_STATUS;
-        let value = (&raw mut status).cast();
-        let result = unsafe { stream.codec.raw_api().set_option(option, value) };
-        if result != 0 {
-            return Err(io::Error::other("OpenH264 delivery feedback failed"));
-        }
-        let picture = self.write(&mut stream)?;
-        Ok((stream, picture))
+        self.option(ENCODER_OPTION_DELIVERY_STATUS, &mut feedback)
     }
 
-    fn write(&mut self, stream: &mut Stream) -> Result<Picture> {
-        let frame = stream
-            .codec
-            .encode(&self.samples)
-            .map_err(io::Error::other)?;
-        let size = frame.raw_info().iFrameSizeInBytes;
-        if frame.frame_type() == FrameType::Skip || size <= 0 {
-            return Err(io::Error::other("OpenH264 returned an empty frame"));
+    pub(super) fn encode(&mut self, samples: Samples<'_>) -> Result<(usize, bool)> {
+        let Samples {
+            y,
+            u,
+            v,
+            pitch,
+            rows,
+        } = samples;
+        let planes = [
+            y.as_mut_ptr(),
+            u.as_mut_ptr(),
+            v.as_mut_ptr(),
+            ptr::null_mut(),
+        ];
+        let source = SSourcePicture {
+            iColorFormat: videoFormatI420,
+            iPicWidth: pitch,
+            iPicHeight: rows,
+            iStride: [pitch, pitch / 2, pitch / 2, 0],
+            pData: planes,
+            ..Default::default()
+        };
+        let raw = self.handle.as_ptr();
+        let info = &mut *self.frame;
+        let status = unsafe { (**raw).EncodeFrame.unwrap()(raw, &source, info) };
+        if status != 0 {
+            return Err(Error::other("OpenH264 encoding failed"));
         }
-        stream.previous = size as usize;
-        let output = &mut *self.output;
-        if stream.previous + 8 + output.len() > self.budget.limit {
-            return Ok(Picture::Oversize);
+        if info.iFrameSizeInBytes <= 0 || info.eFrameType == videoFrameTypeSkip {
+            return Err(Error::other("OpenH264 produced no frame"));
         }
-        let key = frame.frame_type() == FrameType::IDR;
-        output.reserve(stream.previous + 8);
+        let size = info.iFrameSizeInBytes as usize;
+        let key = info.eFrameType == videoFrameTypeIDR;
+        Ok((size, key))
+    }
+
+    pub fn write(&self, output: &mut BytesMut) -> Result<()> {
+        let info = &self.frame;
+        let size = info.iFrameSizeInBytes as usize;
+        let key = info.eFrameType == videoFrameTypeIDR;
+        output.reserve(size + 8);
         output.put_u32(size as u32);
         output.put_u32(u32::from(key));
-        frame
-            .write(&mut output.writer())
-            .map_err(io::Error::other)?;
-        Ok(if key {
-            Picture::Keyframe
-        } else {
-            Picture::Predicted
-        })
+        let end = output.len() + size;
+        let layers = info
+            .sLayerInfo
+            .get(..info.iLayerNum as usize)
+            .ok_or_else(|| Error::other("invalid H.264 layer count"))?;
+        for layer in layers {
+            if layer.iNalCount <= 0 {
+                continue;
+            }
+            if layer.pNalLengthInByte.is_null() {
+                return Err(Error::other("missing NAL lengths"));
+            }
+            let count = layer.iNalCount as usize;
+            let lengths = unsafe { slice::from_raw_parts(layer.pNalLengthInByte, count) };
+            let bytes = lengths.iter().map(|&n| n as usize).sum::<usize>();
+            if bytes > end - output.len() || layer.pBsBuf.is_null() {
+                return Err(Error::other("invalid H.264 layer"));
+            }
+            let data = unsafe { slice::from_raw_parts(layer.pBsBuf, bytes) };
+            output.extend_from_slice(data);
+        }
+        if output.len() != end {
+            return Err(Error::other("incomplete H.264 frame"));
+        }
+        Ok(())
+    }
+}
+
+impl VideoBudget {
+    fn configure(&self, config: &mut SEncParamExt, samples: &Samples<'_>, ceiling: u8) {
+        let width = samples.pitch;
+        let height = samples.rows;
+        let area = f64::from(width * height);
+        let density = area / self.target.max(1) as f64;
+        let intra = area / self.intra.max(1) as f64;
+        let floor = 30.0 + 5.0 * (intra / 12.0).log2();
+        let predicted = 26.0 + 5.0 * (density / 7.0).log2();
+        let minimum = (floor.ceil() as u8).clamp(ceiling - 14, ceiling);
+        let maximum = (predicted.round() as u8).clamp(minimum, ceiling);
+        config.iUsageType = CAMERA_VIDEO_REAL_TIME;
+        config.iPicWidth = width;
+        config.iPicHeight = height;
+        config.iRCMode = RC_BUFFERBASED_MODE;
+        config.iTargetBitrate =
+            (self.target.saturating_mul(8 * 30)).clamp(1, i32::MAX as usize) as i32;
+        config.fMaxFrameRate = 30.0;
+        config.iMinQp = minimum.into();
+        config.iMaxQp = maximum.into();
+        config.iMultipleThreadIdc = self.threads;
+        config.iComplexityMode = LOW_COMPLEXITY;
+        config.eSpsPpsIdStrategy = CONSTANT_ID;
+        config.bEnableFrameSkip = false;
+        config.bEnableSceneChangeDetect = false;
+        config.bEnableAdaptiveQuant = false;
+        config.bEnableBackgroundDetection = false;
+        config.bEnableLongTermReference = false;
+        config.bEnableDenoise = false;
+        config.iLoopFilterDisableIdc = 0;
+        config.uiIntraPeriod = 0;
+        config.iSpatialLayerNum = 1;
+        config.iTemporalLayerNum = 1;
+        let layer = &mut config.sSpatialLayers[0];
+        layer.uiProfileIdc = PRO_BASELINE;
+        layer.iVideoWidth = width;
+        layer.iVideoHeight = height;
+        layer.fFrameRate = config.fMaxFrameRate;
+        layer.iSpatialBitrate = config.iTargetBitrate;
+        layer.iMaxSpatialBitrate = config.iTargetBitrate;
+        layer.bVideoSignalTypePresent = true;
+        layer.uiVideoFormat = VF_UNDEF as u8;
+        layer.bColorDescriptionPresent = true;
+        layer.uiColorPrimaries = CP_SMPTE170M as u8;
+        layer.uiTransferCharacteristics = TRC_SMPTE170M as u8;
+        layer.uiColorMatrix = CM_SMPTE170M as u8;
+        if self.threads > 1 {
+            layer.sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
+            layer.sSliceArgument.uiSliceNum = self.threads.into();
+        }
     }
 }

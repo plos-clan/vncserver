@@ -7,8 +7,9 @@ pub(crate) type Rgba = [u8; 4];
 #[derive(Clone, Copy)]
 pub(crate) struct Image<'a> {
     pub(crate) pixels: &'a [Rgba],
-    pub(super) width: u16,
-    pub(super) height: u16,
+    pub(crate) pitch: usize,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
 }
 
 impl<'a> Image<'a> {
@@ -20,15 +21,43 @@ impl<'a> Image<'a> {
         }
         Ok(Self {
             pixels,
+            pitch: width.into(),
             width,
             height,
         })
     }
 
+    pub fn window(data: &'a [u8], stride: u16, rect: Rect) -> io::Result<Self> {
+        let pitch = usize::from(stride);
+        let (pixels, extra) = data.as_chunks::<4>();
+        if rect.area() == 0 || rect.right() > u32::from(stride) || !extra.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let start = usize::from(rect.y) * pitch + usize::from(rect.x);
+        let end = (rect.bottom() as usize - 1) * pitch + rect.right() as usize;
+        let pixels = pixels.get(start..end).ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(Self {
+            pixels,
+            width: rect.width,
+            height: rect.height,
+            pitch,
+        })
+    }
+
+    pub(super) fn pairs(self, count: usize) -> impl ExactSizeIterator<Item = [Rgba; 2]> {
+        let width = usize::from(self.width);
+        let area = width * usize::from(self.height);
+        let step = area.div_ceil(count) | 1;
+        let columns = width - 1;
+        let pairs = columns * usize::from(self.height);
+        (0..pairs).step_by(step).map(move |index| {
+            let start = index / columns * self.pitch + index % columns;
+            [self.pixels[start], self.pixels[start + 1]]
+        })
+    }
+
     pub(super) fn correlated(self) -> bool {
-        let pairs = self.pixels.array_windows::<2>();
-        let step = pairs.len().div_ceil(512).max(1) | 1;
-        let samples = pairs.step_by(step);
+        let samples = self.pairs(512);
         let count = samples.len();
         let contrast: usize = samples
             .map(|pair| {
@@ -42,7 +71,7 @@ impl<'a> Image<'a> {
     }
 
     pub(crate) fn rows(self, rect: Rect) -> impl Iterator<Item = &'a [Rgba]> {
-        let stride = usize::from(self.width);
+        let stride = self.pitch;
         let start = usize::from(rect.y) * stride + usize::from(rect.x);
         let width = usize::from(rect.width);
         self.pixels[start..]
@@ -61,10 +90,10 @@ pub(super) struct Region<'a> {
 impl<'a> Region<'a> {
     pub fn contiguous(self) -> Option<&'a [Rgba]> {
         let Self { image, rect } = self;
-        if rect.width != image.width && rect.height != 1 {
+        if usize::from(rect.width) != image.pitch && rect.height != 1 {
             return None;
         }
-        let start = usize::from(rect.y) * usize::from(image.width) + usize::from(rect.x);
+        let start = usize::from(rect.y) * image.pitch + usize::from(rect.x);
         Some(&image.pixels[start..start + rect.area()])
     }
 
@@ -79,6 +108,7 @@ impl<'a> Region<'a> {
         });
         Image {
             pixels,
+            pitch: self.rect.width.into(),
             width: self.rect.width,
             height: self.rect.height,
         }

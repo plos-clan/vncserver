@@ -168,14 +168,6 @@ impl PixelFormat {
             out.copy_from_slice(&value[offset..offset + N]);
         }
     }
-
-    pub(super) fn fidelity(&self) -> Fidelity {
-        if *self == Self::RGBA32 {
-            Fidelity::Exact
-        } else {
-            Fidelity::Approximate
-        }
-    }
 }
 
 impl Region<'_> {
@@ -193,6 +185,6 @@ impl Region<'_> {
                 format.translate(row, output);
             }
         }
-        Encoded::Written(format.fidelity())
+        Encoded::Written(Fidelity::Exact)
     }
 }

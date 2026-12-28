@@ -4,20 +4,48 @@ use std::time::Instant;
 use bytes::{BufMut, BytesMut};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
-use crate::encoding::Image;
+use crate::encoding::{Image, JpegMode};
 use crate::rect::Rect;
 
 pub(in crate::encoding) struct JpegSettings {
     pub quality: u8,
-    pub bytes_per_second: Option<f64>,
+    pub mode: JpegMode,
 }
 
 impl JpegSettings {
-    pub const HEADER: usize = 640;
+    const HEADER: usize = 640;
+    pub(in crate::encoding) const WIDTH: u16 = 2048;
+
+    fn sampling(&self, image: Image<'_>) -> SamplingFactor {
+        if !matches!(self.mode, JpegMode::High) || image.width < 2 {
+            return SamplingFactor::R_4_2_2;
+        }
+        let width = usize::from(image.width);
+        let stride = image.pixels.len().div_ceil(512).max(1) | 1;
+        let mut contrast = 0;
+        let mut samples = 0;
+        for pos in (0..image.pixels.len() - 1).step_by(stride) {
+            if (pos + 1).is_multiple_of(width) {
+                continue;
+            }
+            let first = image.pixels[pos].map(i16::from);
+            let next = image.pixels[pos + 1].map(i16::from);
+            let [r, g, b, _] = std::array::from_fn(|i| first[i] - next[i]);
+            contrast += i32::from(r.max(g).max(b) - r.min(g).min(b));
+            samples += 1;
+        }
+        if contrast > samples {
+            SamplingFactor::R_4_4_4
+        } else {
+            SamplingFactor::R_4_2_2
+        }
+    }
 
     pub fn size(bounds: Rect, area: usize) -> (u16, u16) {
         let columns = (area / 8).max(1);
-        let mut width = columns.min(usize::from(bounds.width)).min(2048) as u16;
+        let mut width = columns
+            .min(usize::from(bounds.width))
+            .min(Self::WIDTH.into()) as u16;
         if width < bounds.width && width >= 16 {
             width -= width % 16;
         }
@@ -49,12 +77,14 @@ impl Entropy {
         };
         let payload = bytes.saturating_sub(JpegSettings::HEADER);
         let predicted = (payload as f64 / density) as usize;
-        predicted.min(2048 * 64)
+        predicted.min(usize::from(JpegSettings::WIDTH) * 64)
     }
 
-    fn optimize(&self, pixels: f64, rate: Option<f64>) -> bool {
-        let Some(rate) = rate else {
-            return true;
+    fn optimize(&self, pixels: f64, mode: JpegMode) -> bool {
+        let rate = match mode {
+            JpegMode::Compact => return true,
+            JpegMode::High => return false,
+            JpegMode::Adaptive(rate) => rate,
         };
         let saved = Self::TABLE_BYTES + self.bytes_per_pixel * pixels * Self::SAVINGS;
         let cost = self.seconds_per_pixel * pixels * Self::EXTRA_WORK;
@@ -68,11 +98,11 @@ impl Entropy {
         output: &mut BytesMut,
     ) -> io::Result<()> {
         let pixels = image.pixels.len() as f64;
-        let optimized = self.optimize(pixels, settings.bytes_per_second);
+        let optimized = self.optimize(pixels, settings.mode);
         let start = output.len();
         let clock = Instant::now();
         let mut encoder = Encoder::new(output.writer(), settings.quality);
-        encoder.set_sampling_factor(SamplingFactor::R_4_2_2);
+        encoder.set_sampling_factor(settings.sampling(image));
         encoder.set_optimized_huffman_tables(optimized);
         let rgba = image.pixels.as_flattened();
         encoder
@@ -98,5 +128,26 @@ impl Entropy {
         self.seconds_per_pixel += weight * (elapsed / pixels - self.seconds_per_pixel);
         self.bytes_per_pixel += weight * (bytes / pixels - self.bytes_per_pixel);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_detail_preserves_chroma_at_vertical_edges() {
+        let mut settings = JpegSettings {
+            mode: JpegMode::High,
+            quality: 90,
+        };
+        let colors = [[160, 20, 20, 255], [20, 160, 20, 255]];
+        let shades = [[0, 0, 0, 255], [240, 240, 240, 255]];
+        let color = Image::new(colors.as_flattened(), 2, 1).unwrap();
+        let gray = Image::new(shades.as_flattened(), 2, 1).unwrap();
+        assert_eq!(settings.sampling(color), SamplingFactor::R_4_4_4);
+        assert_eq!(settings.sampling(gray), SamplingFactor::R_4_2_2);
+        settings.mode = JpegMode::Compact;
+        assert_eq!(settings.sampling(color), SamplingFactor::R_4_2_2);
     }
 }

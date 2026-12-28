@@ -1,5 +1,7 @@
 mod feedback;
 mod media;
+mod meter;
+mod pacing;
 mod shards;
 
 use std::collections::HashMap;
@@ -14,11 +16,12 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 pub(super) use feedback::Command;
-pub(super) use media::{Media, Plan, Route as DeliveryRoute};
+pub(super) use media::{Media, Path, Route as DeliveryRoute};
+pub(super) use pacing::{Plan, Traffic};
 pub(super) use shards::{Frame, Packetizer};
 
 pub(super) const OFFER_BYTES: usize = 33;
-pub(super) const ENCODING: i32 = i32::from_be_bytes(*b"VDG4");
+pub(super) const ENCODING: i32 = i32::from_be_bytes(*b"VDG5");
 const NOISE: &str = "Noise_NN_25519_ChaChaPoly_SHA256";
 const MTU: usize = 1200;
 pub(super) const BODY: usize = MTU - 32;
@@ -127,8 +130,13 @@ struct ReplayWindow {
 
 impl ReplayWindow {
     fn loss(&self) -> f64 {
+        if self.seen == 0 {
+            return 0.0;
+        }
         let span = self.highest.saturating_add(1).min(u128::BITS.into());
-        1.0 - f64::from(self.seen.count_ones()) / span as f64
+        let recent = (span / 4).min(8);
+        let delivered = (self.seen >> recent).count_ones();
+        1.0 - f64::from(delivered) / (span - recent) as f64
     }
 
     fn accept(&mut self, nonce: u64) -> bool {

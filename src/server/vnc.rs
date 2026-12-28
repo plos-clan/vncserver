@@ -99,15 +99,13 @@ impl VncServer {
         password: Option<String>,
     ) -> (Self, mpsc::UnboundedReceiver<ServerEvent>) {
         let (events, receiver) = mpsc::unbounded_channel();
-        let concurrency = std::thread::available_parallelism()
-            .map_or(1, |count| count.get().saturating_sub(1).max(1));
         let shared = Shared {
             framebuffer,
             name,
             auth: password.as_deref().map(VncAuth::new),
             clients: Mutex::new(HashMap::new()),
             next_id: AtomicUsize::new(1),
-            workers: Arc::new(Semaphore::new(concurrency)),
+            workers: Arc::new(Semaphore::new(*super::render::WORKERS)),
             events,
         };
         let server = Self {

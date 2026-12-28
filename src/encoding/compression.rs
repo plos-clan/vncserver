@@ -14,13 +14,13 @@ pub(super) enum Algorithm {
 pub(crate) enum Effort {
     Fastest,
     Fast,
-    Balanced,
     #[default]
+    Balanced,
     Compact,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Level {
+pub(crate) enum Level {
     Fastest = 1,
     Fast = 3,
     Light = 5,
@@ -29,9 +29,15 @@ pub(super) enum Level {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum Window {
+    Tile = 20,
+    Desktop = 23,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Compression {
     Zlib(u8),
-    Zstd(Level),
+    Zstd(Level, Window),
 }
 
 struct Zstd {
@@ -40,10 +46,10 @@ struct Zstd {
 }
 
 impl Zstd {
-    fn new() -> Result<Self> {
+    fn new(window: Window) -> Result<Self> {
         let mut context = CCtx::try_create().ok_or(io::ErrorKind::OutOfMemory)?;
         context
-            .set_parameter(CParameter::WindowLog(20))
+            .set_parameter(CParameter::WindowLog(window as u32))
             .map_err(Self::error)?;
         Ok(Self {
             context,
@@ -116,13 +122,13 @@ impl Stream {
         input: &[u8],
         output: &mut BytesMut,
     ) -> Result<()> {
-        let level = match compression {
+        let (level, window) = match compression {
             Compression::Zlib(level) => return self.deflate(level, input, output),
-            Compression::Zstd(level) => level,
+            Compression::Zstd(level, window) => (level, window),
         };
         let encoder = match &mut self.zstd {
             Some(encoder) => encoder,
-            None => self.zstd.insert(Zstd::new()?),
+            None => self.zstd.insert(Zstd::new(window)?),
         };
         encoder.write(level, input, output)
     }
@@ -151,5 +157,27 @@ impl Stream {
             }
             reserve *= 2;
         }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ZstdFrame(Option<CCtx<'static>>);
+
+impl ZstdFrame {
+    pub fn write(&mut self, src: &[u8], level: Level, dst: &mut BytesMut) -> Result<()> {
+        let codec = match &mut self.0 {
+            Some(codec) => codec,
+            None => {
+                let context = CCtx::try_create().ok_or(io::ErrorKind::OutOfMemory)?;
+                self.0.insert(context)
+            }
+        };
+        let start = dst.len();
+        dst.resize(start + zstd_safe::compress_bound(src.len()), 0);
+        let size = codec
+            .compress(&mut dst[start..], src, level as i32)
+            .map_err(Zstd::error)?;
+        dst.truncate(start + size);
+        Ok(())
     }
 }

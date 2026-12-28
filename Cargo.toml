@@ -19,11 +19,11 @@ jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 libc = "0.2.191"
 linux-raw-sys = { version = "0.12.1", features = ["net"] }
 memmap2 = "0.9.12"
-openh264 = "0.9.10"
-openh264-sys2 = { version = "0.9.10", default-features = false }
+openh264-sys2 = { version = "0.9.10", features = ["source"] }
 reed-solomon-simd = "3.1.0"
 smallvec = "1.16.6"
 socket2 = { version = "0.6.7", features = ["all"] }
+wide = "1.8.0"
 wayland-client = "0.31.15"
 xkbcommon = "0.9.0"
 yuv = "0.8.23"

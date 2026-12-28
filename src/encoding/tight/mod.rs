@@ -4,15 +4,15 @@ mod jpeg;
 use bytes::{Buf, BufMut, BytesMut};
 use std::io::{self, Result};
 
-use super::compression::{Compression, Stream};
-use super::palette::{IndexedPalette, Reduction, Shades};
+use super::compression::{Compression, Stream, Window};
+use super::palette::IndexedPalette;
 use super::{Encoded, Fidelity, Image, PixelFormat, Rgba};
 use gradient::Gradient;
 use jpeg::Entropy;
 pub(super) use jpeg::JpegSettings;
 
 pub(super) enum Filter {
-    Adaptive(Option<u8>),
+    Text,
     Continuous,
     Copy,
     Jpeg(JpegSettings),
@@ -49,8 +49,9 @@ enum Channel {
 
 impl Channel {
     fn compression(self, setting: Compression) -> Compression {
-        use Compression::Zlib;
+        use Compression::{Zlib, Zstd};
         match (self, setting) {
+            (Self::Copy, Zstd(level, _)) => Zstd(level, Window::Desktop),
             (Self::Bitmap, Zlib(2 | 3)) => Zlib(3),
             (_, Zlib(2 | 3)) => Zlib(4),
             (Self::Bitmap, Zlib(4..)) => Zlib(7),
@@ -70,7 +71,6 @@ pub(super) struct TightEncoder {
     streams: [Stream; 4],
     pub(super) reset: bool,
     palette: IndexedPalette,
-    shades: Shades,
     pub(super) entropy: Entropy,
     data: BytesMut,
 }
@@ -82,21 +82,13 @@ impl TightEncoder {
         format: Format,
         output: &mut BytesMut,
     ) -> Result<Encoded> {
-        let mut fidelity = format.pixels.fidelity();
         let rgb = image.pixels.iter().map(|&[r, g, b, _]| [r, g, b]);
-        let mut indexed = self.palette.index(rgb, 256, &mut self.data).is_some();
-        if !indexed && let Filter::Adaptive(Some(tolerance)) = format.filter {
-            let reduced = self
-                .shades
-                .reduce(image, tolerance, &mut self.palette, &mut self.data);
-            if let Reduction::Split(w, h) = reduced {
-                return Ok(Encoded::Split(w, h));
-            }
-            indexed = matches!(reduced, Reduction::Indexed);
-            if indexed {
-                fidelity = Fidelity::Approximate;
-            }
-        }
+        let limit = if matches!(format.filter, Filter::Text) {
+            16
+        } else {
+            256
+        };
+        let indexed = self.palette.index(rgb, limit, &mut self.data).is_some();
         let reset = std::mem::take(&mut self.reset);
         if reset {
             for stream in &mut self.streams {
@@ -104,10 +96,11 @@ impl TightEncoder {
             }
         }
         let control = output.len();
+        let mut quality = Fidelity::Exact;
         if indexed {
             self.indexed(usize::from(image.width), &format, output)?;
         } else if let Filter::Jpeg(settings) = &format.filter {
-            fidelity = Fidelity::Approximate;
+            quality = Fidelity::Approximate;
             output.put_u8(0x90);
             self.write_block(Block::Jpeg(image, settings), output)?;
         } else {
@@ -116,7 +109,7 @@ impl TightEncoder {
         if reset {
             output[control] |= 0x0f;
         }
-        Ok(Encoded::Written(fidelity))
+        Ok(Encoded::Written(quality))
     }
 
     fn full_color(
@@ -125,16 +118,12 @@ impl TightEncoder {
         format: &Format,
         output: &mut BytesMut,
     ) -> Result<()> {
-        let gradient = Gradient::new(image);
-        let predict = format.pixels.tight_rgb()
-            && match format.filter {
-                Filter::Continuous => image.correlated(),
-                Filter::Adaptive(_) => gradient.select(),
-                _ => false,
-            };
+        let predict = matches!(format.filter, Filter::Continuous)
+            && format.pixels.tight_rgb()
+            && image.correlated();
         let channel = if predict {
             output.extend_from_slice(&[0x70, 2]);
-            gradient.write(&mut self.data);
+            Gradient::new(image).write(&mut self.data);
             Channel::Gradient
         } else {
             output.put_u8(0);

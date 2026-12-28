@@ -15,42 +15,6 @@ impl<'a> Gradient<'a> {
         }
     }
 
-    pub fn select(&self) -> bool {
-        let mut raw = [0_u16; 256];
-        let mut filtered = [0_u16; 256];
-        let step = self.pixels.len().div_ceil(raw.len());
-        let mut count = 0;
-        let mut repeated = 0;
-        for index in (0..self.pixels.len()).step_by(step) {
-            let (residual, matches) = self.sample(index);
-            let color = &self.pixels[index][..3];
-            repeated += usize::from(matches);
-            for (&value, residual) in color.iter().zip(residual) {
-                raw[usize::from(value)] += 1;
-                filtered[usize::from(residual)] += 1;
-            }
-            count += 3;
-        }
-        let cost = |frequency: u16| {
-            let frequency = usize::from(frequency);
-            let ratio = (count - 1) / frequency;
-            let length = usize::BITS - ratio.leading_zeros();
-            frequency * length as usize
-        };
-        let bits = |frequencies: &[u16]| -> usize {
-            frequencies
-                .iter()
-                .copied()
-                .filter(|&n| n != 0)
-                .map(cost)
-                .sum()
-        };
-        let samples = count / 3;
-        let literals = samples - repeated;
-        let predicted = (bits(&filtered) + count) * samples;
-        predicted < bits(&raw) * literals
-    }
-
     pub fn write(&self, output: &mut BytesMut) {
         output.clear();
         output.resize(self.pixels.len() * 3, 0);
@@ -75,26 +39,6 @@ impl<'a> Gradient<'a> {
                 *target = Self::difference(pixel, left, above, corner);
             }
         }
-    }
-
-    fn sample(&self, index: usize) -> ([u8; 3], bool) {
-        let pixel = self.pixels[index];
-        let left = (!index.is_multiple_of(self.width)).then(|| self.pixels[index - 1]);
-        let previous = index.checked_sub(self.width);
-        let above = previous.map(|i| self.pixels[i]);
-        let corner = match previous {
-            Some(i) if left.is_some() => self.pixels[i - 1],
-            _ => [0; 4],
-        };
-        let mut neighbors = [left, above].into_iter().flatten();
-        let repeated = neighbors.any(|other| other[..3] == pixel[..3]);
-        let residual = Self::difference(
-            pixel,
-            left.unwrap_or_default(),
-            above.unwrap_or_default(),
-            corner,
-        );
-        (residual, repeated)
     }
 
     fn difference(pixel: Rgba, left: Rgba, above: Rgba, corner: Rgba) -> [u8; 3] {

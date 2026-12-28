@@ -1,4 +1,5 @@
 use smallvec::{SmallVec, smallvec};
+use std::time::Instant;
 
 use crate::rect::Rect;
 
@@ -37,7 +38,7 @@ pub(super) trait Merge {
     fn add(&mut self, rect: Rect);
     fn subtract(&mut self, rect: Rect);
     fn overlaps(&self, other: &Self) -> bool;
-    fn covers(&self, rect: Rect, tolerance: usize) -> bool;
+    fn covers(&self, rect: Rect) -> bool;
 }
 
 impl Merge for Areas {
@@ -78,17 +79,14 @@ impl Merge for Areas {
             .any(|&r| other.iter().any(|&w| r.intersect(w).is_some()))
     }
 
-    fn covers(&self, rect: Rect, tolerance: usize) -> bool {
+    fn covers(&self, rect: Rect) -> bool {
         if let [only] = self.as_slice() {
-            return only
-                .intersect(rect)
-                .is_some_and(|r| r.area() >= rect.area() - tolerance);
+            return only.intersect(rect) == Some(rect);
         }
         let mut holes: Areas = smallvec![rect];
         for &area in self {
             holes.subtract(area);
-            let remaining: usize = holes.iter().map(|r| r.area()).sum();
-            if remaining <= tolerance {
+            if holes.is_empty() {
                 return true;
             }
         }
@@ -96,47 +94,123 @@ impl Merge for Areas {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Content {
-    #[default]
-    Still,
-    Copy,
-    Video {
-        key: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Prediction {
+    Intra,
+    Inter,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Capture {
+    Refresh,
+    Update {
+        active: Option<Rect>,
+        since: Instant,
     },
+    Repair,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PageScope {
+    pub region: Rect,
+    pub capture: Capture,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) enum Publication {
+    #[default]
+    Direct,
     Page {
         generation: u32,
+        part: u32,
         last: bool,
+        scope: PageScope,
     },
+    Overlay(u32),
 }
 
 #[derive(Default)]
 pub(super) struct Impact {
     pub changed: Areas,
-    pub content: Content,
+    pub reads: Areas,
+    pub video: Option<Prediction>,
+    pub linked: bool,
+    pub publication: Publication,
 }
 
 impl Impact {
+    pub fn protected(&self) -> bool {
+        matches!(self.publication, Publication::Page { .. })
+            || !self.reads.is_empty()
+            || self.video == Some(Prediction::Intra)
+    }
+
     pub fn dependent(&self) -> bool {
-        !matches!(self.content, Content::Still | Content::Video { key: true })
+        let predictive = self.video == Some(Prediction::Inter);
+        let ordered = matches!(self.publication, Publication::Page { .. });
+        predictive || self.linked || !self.reads.is_empty() || ordered
+    }
+
+    pub fn replayable(&self) -> bool {
+        let direct = matches!(self.publication, Publication::Direct);
+        direct && !self.reads.is_empty() && self.video.is_none()
+    }
+
+    pub fn allows_preview(&self, feedback: &Self) -> bool {
+        let writes = &feedback.changed;
+        if self.changed.overlaps(writes) || self.reads.overlaps(writes) {
+            return false;
+        }
+        let Publication::Overlay(id) = feedback.publication else {
+            return self.video.is_some() || self.replayable();
+        };
+        let Publication::Page {
+            generation,
+            part,
+            last,
+            scope,
+        } = self.publication
+        else {
+            return false;
+        };
+        if generation != id || last || part == 0 {
+            return false;
+        }
+        scope.capture != Capture::Refresh
+            && writes.iter().all(|r| r.intersect(scope.region).is_none())
     }
 
     pub fn replaces(&self, earlier: &Self) -> bool {
-        use Content::*;
-        match (earlier.content, self.content) {
-            (Page { last: true, .. }, _) => return false,
-            (Page { generation: a, .. }, Page { generation: b, .. }) => return a != b,
-            (Page { .. }, _) => return true,
-            (Video { .. }, Video { key: true }) => return self.changed == earlier.changed,
-            (Video { .. }, _) => return false,
-            (Still | Copy, _) => {}
+        use Publication::*;
+        if let Page {
+            generation, last, ..
+        } = earlier.publication
+        {
+            let Page {
+                generation: new,
+                part,
+                ..
+            } = self.publication
+            else {
+                return false;
+            };
+            return !last && part == 0 && generation != new;
         }
-        if self.changed.is_empty() || self.dependent() {
+        if !matches!((self.publication, earlier.publication), (Direct, Direct)) {
+            return false;
+        }
+        if self.dependent() || self.changed.is_empty() {
+            return false;
+        }
+        if earlier.linked || !earlier.reads.is_empty() {
+            return false;
+        }
+        if earlier.video.is_some() && self.video != Some(Prediction::Intra) {
             return false;
         }
         earlier
             .changed
             .iter()
-            .all(|&rect| self.changed.covers(rect, 0))
+            .all(|&rect| self.changed.covers(rect))
     }
 }

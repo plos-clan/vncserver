@@ -11,25 +11,24 @@ mod tight;
 mod zrle;
 
 use crate::rect::Rect;
-pub(crate) use batch::{Batch, BatchPlan, Encoded, Fidelity, Route, TileKind};
+pub(crate) use batch::{Batch, BatchPlan, Encoded, Fidelity, History, JpegMode};
 use compression::Algorithm;
-pub(crate) use compression::Effort;
+pub(crate) use compression::{Effort, Level, ZstdFrame};
 pub use format::PixelFormat;
-use h264::Video;
-pub(crate) use h264::{Picture, VideoBudget};
-use image::Region;
+pub(crate) use h264::{FrameKind, Video, VideoCost};
+pub(crate) use h264::{Picture, VideoBudget, VideoFrame, VideoRegion};
 pub(crate) use image::{Image, Rgba};
-use layout::Layout;
 pub(crate) use layout::Surface;
+use layout::{Analysis, Layout};
 use planar::Planar;
 pub(crate) use selection::Selection;
 use selection::{Options, Still};
-use tight::{JpegSettings, TightEncoder};
+use tight::TightEncoder;
 use zrle::ZrleEncoder;
 
 pub(crate) const ENCODING_COPY_RECT: i32 = 1;
 const PLANAR: i32 = i32::from_be_bytes(*b"VPD1");
-pub(crate) const PAGE: i32 = i32::from_be_bytes(*b"VPG1");
+pub(crate) const PAGE: i32 = i32::from_be_bytes(*b"VPG2");
 pub(crate) const ENCODING_H264: i32 = 50;
 
 #[derive(Default)]
@@ -38,6 +37,7 @@ pub(crate) struct Encoder {
     pub(crate) copy_rect: bool,
     pub(crate) pages: bool,
     planar: Planar,
+    density: batch::Density,
     options: Options,
     format: PixelFormat,
     layout: Layout,
@@ -62,12 +62,40 @@ impl Encoder {
         self.tight.reset = true;
     }
 
-    pub fn refresh_limit(&self) -> usize {
+    pub fn invalidate(&mut self, region: Rect) {
+        self.tight.reset = true;
+        if let Some(video) = &mut self.video {
+            video.invalidate(region);
+        }
+    }
+
+    pub fn feedback(
+        &mut self,
+        image: Image<'_>,
+        output: &mut bytes::BytesMut,
+        generation: Option<u32>,
+    ) -> std::io::Result<()> {
+        use bytes::BufMut;
+        if let Some(id) = generation {
+            output.put_i32(PAGE);
+            output.put_u32(id);
+        } else {
+            output.put_i32(PLANAR);
+        }
+        self.planar.encode(image, Level::Fastest, output)
+    }
+
+    pub fn planar_enabled(&self) -> bool {
+        self.options.planar
+            && self.format == PixelFormat::RGBA32
+            && self.options.primary == Still::Tight(Algorithm::Zstd)
+    }
+
+    pub fn tile_limit(&self) -> usize {
         if self.options.primary == Still::Raw && self.options.quality.is_none() {
             return usize::MAX;
         }
-        let quality = self.options.quality.unwrap_or(6);
-        usize::from(quality.clamp(3, 6)) * 32 * 1024
+        192 * 1024
     }
 
     pub fn independent(&self) -> bool {
@@ -82,27 +110,16 @@ impl Encoder {
         }
     }
 
-    pub fn tiles(
-        &mut self,
-        image: Image<'_>,
-        crop: Rect,
-        limit: usize,
-    ) -> impl Iterator<Item = (Rect, Surface)> + '_ {
-        let options = self.options;
-        let photo_area = options.jpeg_quality(self.format).map(|_| {
-            let estimated = self.tight.entropy.tile_area(limit / 2);
-            estimated.max((limit - 128) / 4)
-        });
-        let zstd = options.primary == Still::Tight(Algorithm::Zstd);
-        let split = photo_area.is_some() || zstd;
-        let region = Region { image, rect: crop };
-        let zones = self.layout.divide(region, split);
-        zones.iter().flat_map(move |&(bounds, surface)| {
-            let (width, height) = match (surface, photo_area) {
-                (Surface::Photo, Some(area)) => JpegSettings::size(bounds, area),
-                _ => options.tile_size(bounds, limit),
-            };
-            bounds.tiles(width, height).map(move |tile| (tile, surface))
-        })
+    pub fn layout(&mut self, image: Image<'_>, native: bool) -> &[(Rect, Surface)] {
+        let zstd = self.options.primary == Still::Tight(Algorithm::Zstd);
+        let jpeg = self.options.jpeg_quality(self.format).is_some();
+        let analysis = if jpeg && !native {
+            Analysis::Multiscale
+        } else if zstd || jpeg {
+            Analysis::Spatial
+        } else {
+            Analysis::Whole
+        };
+        self.layout.divide(image, analysis)
     }
 }

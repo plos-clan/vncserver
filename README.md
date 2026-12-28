@@ -9,18 +9,18 @@ The server implements RFB 3.8 and accepts inbound connections.
 - Ordered input dispatch with atomic Linux uinput key frames
 - Pointer input via `zwlr-virtual-pointer-v1`
 - Clipboard sharing via `ext-data-control-v1`
-- Regional CPU H.264 with per-connection bitrate adaptation
+- Regional CPU H.264 with per-track prediction and parallel slices
 - Client-negotiated Tight JPEG via the Rust `jpeg-encoder` crate
 - Independent input reading and serialized output with bounded encoding work
 - Shared latest framebuffer without a queued capture backlog
-- Exact per-client RGB differencing with reusable snapshot storage
+- Exact per-client RGB differencing with shared immutable full snapshots
 - Tight and ZRLE with negotiated zlib or Zstd compression
 
 ## Build
 
 Building requires Rust, C and C++ toolchains and the libxkbcommon development
-library. Cargo builds OpenH264 and Zstd from source. NASM enables x86 assembly
-optimizations.
+library. Cargo builds OpenH264 and Zstd from source. On x86, you can install
+NASM before compiling to get better encoding performance.
 
 ## Usage
 

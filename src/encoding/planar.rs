@@ -1,13 +1,13 @@
-use bytes::BytesMut;
+use super::ZstdFrame;
+use bytes::{BufMut, BytesMut};
 use std::io;
-use zstd_safe::{CCtx, compress_bound, get_error_name};
 
 use super::Image;
 use super::compression::Level;
 
 #[derive(Default)]
 pub(super) struct Planar {
-    codec: Option<CCtx<'static>>,
+    codec: ZstdFrame,
     planes: Vec<u8>,
 }
 
@@ -36,20 +36,11 @@ impl Planar {
             blue[i] = db.wrapping_sub(previous[2]);
             previous = [g, dr, db];
         }
-        let codec = match &mut self.codec {
-            Some(codec) => codec,
-            None => self
-                .codec
-                .insert(CCtx::try_create().ok_or(io::ErrorKind::OutOfMemory)?),
-        };
         let start = output.len();
-        let body = start + 4;
-        output.resize(body + compress_bound(bytes), 0);
-        let size = codec
-            .compress(&mut output[body..], planes, level as i32)
-            .map_err(|error| io::Error::other(get_error_name(error)))?;
-        output[start..body].copy_from_slice(&(size as u32).to_be_bytes());
-        output.truncate(body + size);
+        output.put_u32(0);
+        self.codec.write(planes, level, output)?;
+        let size = (output.len() - start - 4) as u32;
+        output[start..start + 4].copy_from_slice(&size.to_be_bytes());
         Ok(())
     }
 }

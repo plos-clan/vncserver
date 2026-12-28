@@ -1,4 +1,4 @@
-use super::compression::{Algorithm, Compression, Level};
+use super::compression::{Algorithm, Compression, Level, Window};
 use super::format::Width;
 use super::{Effort, PixelFormat, Surface};
 use crate::rect::Rect;
@@ -51,7 +51,7 @@ impl Options {
             (Effort::Balanced, Some(Surface::Flat | Surface::Text)) => Level::Light,
             _ => Level::Balanced,
         };
-        Compression::Zstd(level)
+        Compression::Zstd(level, Window::Tile)
     }
 
     pub fn jpeg_quality(&self, format: PixelFormat) -> Option<u8> {
@@ -74,11 +74,18 @@ impl Options {
     }
 
     pub fn tile_size(&self, bounds: Rect, limit: usize) -> (u16, u16) {
-        let maximum = limit - 128;
-        let (width, area) = match self.primary {
-            Still::Tight(_) => (bounds.width.min(2048), maximum / 4),
-            Still::Zrle(_) => (bounds.width, maximum / 6),
-            Still::Raw => (bounds.width, maximum / 4),
+        let bytes = if matches!(self.primary, Still::Zrle(_)) {
+            6
+        } else {
+            4
+        };
+        self.dimensions(bounds, (limit - 128) / bytes)
+    }
+
+    pub fn dimensions(&self, bounds: Rect, area: usize) -> (u16, u16) {
+        let width = match self.primary {
+            Still::Tight(_) => bounds.width.min(2048),
+            _ => bounds.width,
         };
         let width = area.min(usize::from(width)) as u16;
         let rows = area / usize::from(width);

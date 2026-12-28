@@ -1,180 +1,314 @@
+mod budget;
 mod i420;
 mod stream;
+mod worker;
 
-use bytes::BytesMut;
 use std::collections::VecDeque;
-use std::io;
-use std::time::Instant;
+use std::io::{self, Result};
+use std::time::{Duration, Instant};
+use worker::Worker;
 
+use budget::History;
+pub(crate) use budget::{FrameKind, VideoCost};
 use i420::I420;
-use stream::{Frame, Stream};
-pub(crate) use stream::{Picture, VideoBudget};
+use stream::Stream;
 
+use super::Image;
 use super::image::Region;
-use super::{Image, Surface};
 use crate::rect::Rect;
 
+#[derive(Clone, Copy)]
 pub(crate) struct VideoRegion {
     pub rect: Rect,
-    pub crop: Rect,
+    crop: Rect,
+    pub estimate: VideoCost,
 }
 
+pub(crate) struct VideoFrame<'a> {
+    pub image: Image<'a>,
+    pub region: VideoRegion,
+    pub budget: VideoBudget,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VideoBudget {
+    pub target: usize,
+    pub intra: usize,
+    pub threads: u16,
+}
+
+impl VideoBudget {
+    pub fn parallelism(area: usize, available: usize) -> u16 {
+        let threads = area.div_ceil(1 << 21).clamp(1, 4);
+        threads.min(available) as u16
+    }
+}
+
+pub(crate) enum Picture {
+    Keyframe,
+    Predicted,
+    Oversize,
+}
+
+struct Prepared {
+    start: Instant,
+    budget: VideoBudget,
+    fits: bool,
+}
+
+#[derive(Default)]
 struct Track {
     rect: Rect,
-    stream: Box<Stream>,
+    stream: Option<Stream>,
+    history: History,
+    samples: I420,
 }
 
-struct Repair {
-    rect: Rect,
-    updated: Instant,
+impl Track {
+    fn prepare(&mut self, frame: &VideoFrame<'_>) -> Result<Prepared> {
+        let start = Instant::now();
+        let source = Region {
+            image: frame.image,
+            rect: frame.region.crop,
+        };
+        self.samples.convert(source)?;
+        let budget = frame.budget;
+        Ok(Prepared {
+            start,
+            budget,
+            fits: frame.region.estimate.bytes <= budget.target,
+        })
+    }
+
+    fn compress(&mut self, input: Prepared, ceiling: u8) -> Result<(usize, bool)> {
+        let samples = self.samples.samples();
+        let stream = match self.stream.as_mut() {
+            Some(stream) => {
+                stream.feedback(input.fits)?;
+                stream
+            }
+            None => self
+                .stream
+                .insert(Stream::new(&samples, &input.budget, ceiling)?),
+        };
+        let (bytes, key) = stream.encode(samples)?;
+        self.history.record(input.start, bytes, key);
+        Ok((bytes, key))
+    }
 }
 
 pub(crate) struct Video {
     tracks: VecDeque<Track>,
-    repairs: VecDeque<Repair>,
-    samples: I420,
+    worker: Option<Worker>,
     ceiling: u8,
 }
 
 impl Video {
     const MAX_STREAMS: usize = 64;
+    const CACHE_PIXELS: usize = 128 * 1024 * 1024 / size_of::<super::Rgba>();
+    const LONG: u16 = 3840;
+    const SHORT: u16 = 2160;
 
     pub fn new(quality: u8) -> Self {
         Self {
             tracks: VecDeque::new(),
-            repairs: VecDeque::new(),
-            samples: I420::default(),
+            worker: None,
             ceiling: 40 - quality.clamp(2, 9),
         }
     }
 
-    pub fn oldest(&self, viewport: Rect) -> Option<Instant> {
-        self.repairs
-            .iter()
-            .find(|area| area.rect.intersect(viewport).is_some())
-            .map(|area| area.updated)
-    }
-
-    pub fn restore(
-        &mut self,
-        cutoff: Instant,
-        viewport: Rect,
-        mut restore: impl FnMut(Rect) -> bool,
-    ) {
-        self.repairs.retain(|area| {
-            if area.updated > cutoff || area.rect.intersect(viewport).is_none() {
-                return true;
-            }
-            if !restore(area.rect) {
-                return true;
-            }
-            self.tracks
-                .retain(|track| track.rect.intersect(area.rect).is_none());
-            false
-        });
-    }
-
-    pub fn schedule_repair(&mut self, rect: Rect) {
-        let updated = Instant::now();
-        for index in (0..self.repairs.len()).rev() {
-            let prior = &self.repairs[index];
-            let Some(overlap) = prior.rect.intersect(rect) else {
-                continue;
-            };
-            let prior = self.repairs.remove(index).unwrap();
-            if overlap == rect {
-                let rect = prior.rect;
-                self.repairs.push_back(Repair { rect, updated });
-                return;
-            }
-            for rect in prior.rect.without(overlap) {
-                self.repairs.insert(index, Repair { rect, ..prior });
+    pub fn invalidate(&mut self, region: Rect) {
+        for track in &mut self.tracks {
+            if track.rect.intersect(region).is_some() {
+                track.stream = None;
             }
         }
-        self.repairs.push_back(Repair { rect, updated });
     }
 
-    pub fn region(&self, detected: Rect, viewport: Rect) -> Option<VideoRegion> {
-        if detected.width < 16 || detected.height < 16 {
-            return None;
-        }
-        let mut tracks = self.tracks.iter().map(|track| track.rect);
-        let similar = tracks.find_map(|old| {
-            let overlap = old.intersect(detected)?;
-            let covered = old.area().max(detected.area());
-            (overlap.area() >= covered - covered / 4).then_some((old, overlap))
-        });
-        let region = match similar {
-            Some((old, overlap)) if overlap == detected => old.intersect(viewport)?,
-            Some((old, _)) => Self::aligned(old.union(detected), viewport),
-            None => Self::aligned(detected, viewport),
-        };
-        let (width, height) = if region.width >= region.height {
-            (3840, 2160)
-        } else {
-            (2160, 3840)
-        };
-        if region.width > width || region.height > height {
-            return None;
-        }
-        Some(VideoRegion {
-            rect: region,
-            crop: region.relative_to(viewport),
+    pub fn stable(&self, bounds: Rect) -> Option<Rect> {
+        self.tracks.iter().rev().find_map(|track| {
+            let rect = track.rect;
+            let overlap = bounds.intersect(rect)?;
+            let largest = bounds.area().max(rect.area());
+            if track.stream.is_none() || overlap.area() < largest - largest / 8 {
+                return None;
+            }
+            let x = rect.width.abs_diff(bounds.width);
+            let y = rect.height.abs_diff(bounds.height);
+            (x.max(y) < 16).then_some(rect)
         })
     }
 
-    fn aligned(area: Rect, viewport: Rect) -> Rect {
-        const BLOCK: u32 = 16;
-        let span = |position: u16, end: u32, min: u16, max: u32| {
-            let start = u32::from(position).saturating_sub(BLOCK);
-            let start = (start / BLOCK * BLOCK).max(u32::from(min));
-            let end = (end + BLOCK).next_multiple_of(BLOCK).min(max);
-            (start as u16, (end - start) as u16)
-        };
-        let (x, width) = span(area.x, area.right(), viewport.x, viewport.right());
-        let (y, height) = span(area.y, area.bottom(), viewport.y, viewport.bottom());
-        Rect::new(x, y, width, height)
+    pub fn quiet_period(&self, regions: &[Rect]) -> Duration {
+        let intersects =
+            |track: &&Track| regions.iter().any(|&r| track.rect.intersect(r).is_some());
+        self.tracks
+            .iter()
+            .filter(intersects)
+            .map(|track| track.history.interval)
+            .max()
+            .unwrap_or_default()
     }
 
-    pub fn invalidate(&mut self, region: Rect) {
-        self.tracks
-            .retain(|track| track.rect.intersect(region).is_none());
+    pub fn demand(&self, viewport: Rect) -> Option<VideoCost> {
+        let mut demand: Option<VideoCost> = None;
+        for track in self.tracks.iter().rev() {
+            let Some(at) = track.history.captured else {
+                continue;
+            };
+            if at.elapsed() > Duration::from_secs(1) || track.stream.is_none() {
+                continue;
+            }
+            let rect = track.rect;
+            let Some(area) = rect.intersect(viewport) else {
+                continue;
+            };
+            if area.area() >= rect.area() / 2 {
+                let cost = track.history.estimate(rect.area(), 1.0, true);
+                demand = Some(demand.map_or(cost, |sum| sum.combine(cost)));
+            }
+        }
+        demand
+    }
+
+    pub fn regions(
+        &self,
+        bounds: Rect,
+        source: Rect,
+        changed: usize,
+    ) -> impl Iterator<Item = VideoRegion> + '_ {
+        let (w, h) = if bounds.width >= bounds.height {
+            (Self::LONG, Self::SHORT)
+        } else {
+            (Self::SHORT, Self::LONG)
+        };
+        let width = bounds.width.div_ceil(bounds.width.div_ceil(w));
+        let height = bounds.height.div_ceil(bounds.height.div_ceil(h));
+        let density = changed.min(bounds.area()) as f64 / bounds.area() as f64;
+        bounds.tiles(width, height).map(move |rect| {
+            let track = self.tracks.iter().rfind(|t| t.rect == rect);
+            let area = rect.area();
+            let estimate = match track {
+                Some(t) => t.history.estimate(area, density, t.stream.is_some()),
+                None => VideoCost::intra(area),
+            };
+            VideoRegion {
+                rect,
+                crop: rect.relative_to(source),
+                estimate,
+            }
+        })
+    }
+
+    fn activate(&mut self, rect: Rect) {
+        let slot = self.tracks.iter().rposition(|t| t.rect == rect);
+        let track = slot
+            .and_then(|i| self.tracks.remove(i))
+            .unwrap_or_else(|| Track {
+                rect,
+                ..Track::default()
+            });
+        self.invalidate(rect);
+        let mut pixels = rect.area();
+        let recent = self.tracks.iter().rev().take(Self::MAX_STREAMS - 1);
+        let keep = recent
+            .take_while(|t| {
+                pixels += t.rect.area();
+                pixels <= Self::CACHE_PIXELS
+            })
+            .count();
+        self.tracks.drain(..self.tracks.len() - keep);
+        self.tracks.push_back(track);
     }
 
     pub fn encode(
         &mut self,
-        region: VideoRegion,
-        image: Image<'_>,
-        budget: VideoBudget,
-        output: &mut BytesMut,
-    ) -> io::Result<Picture> {
-        let VideoRegion { rect, crop } = region;
-        let slot = self.tracks.iter().rposition(|track| track.rect == rect);
-        let cached = slot
-            .and_then(|i| self.tracks.remove(i))
-            .map(|track| track.stream);
-        let source = Region { image, rect: crop };
-        let frame = Frame {
-            samples: self.samples.convert(source)?,
-            budget,
-            output,
+        frames: &[VideoFrame<'_>],
+        limit: usize,
+        permits: u16,
+        mut write: impl FnMut(Rect, &Stream) -> Result<()>,
+    ) -> Result<Picture> {
+        let area: usize = frames.iter().map(|f| f.region.rect.area()).sum();
+        if frames.len() > Self::MAX_STREAMS || area > Self::CACHE_PIXELS {
+            return Ok(Picture::Oversize);
+        }
+        for frame in frames {
+            self.activate(frame.region.rect);
+        }
+        let Some(first) = self.tracks.len().checked_sub(frames.len()) else {
+            return Err(io::Error::other("duplicate video regions"));
         };
-        let (stream, picture) = match cached {
-            Some(stream) => frame.resume(stream)?,
-            None => {
-                let surface = Surface::sample(image, crop);
-                frame.start(rect.area(), surface, self.ceiling)?
+        let active = &mut self.tracks.make_contiguous()[first..];
+        let mut width = 2;
+        for (track, frame) in active.iter().zip(frames) {
+            if track.rect != frame.region.rect {
+                return Err(io::Error::other("overlapping video tracks"));
             }
-        };
-        if matches!(picture, Picture::Oversize) {
-            return Ok(picture);
+            let stream = track.stream.as_ref();
+            let threads = stream.map_or(frame.budget.threads, |codec| codec.threads);
+            if threads > permits / 2 {
+                width = 1;
+            }
         }
-        self.invalidate(rect);
-        if self.tracks.len() == Self::MAX_STREAMS {
-            self.tracks.pop_front();
+        if width == 2 && frames.len() > 1 && self.worker.is_none() {
+            self.worker = Worker::spawn(self.ceiling).ok();
+            if self.worker.is_none() {
+                width = 1;
+            }
         }
-        self.tracks.push_back(Track { rect, stream });
-        self.schedule_repair(rect);
-        Ok(picture)
+        let groups = active.chunks_mut(width).zip(frames.chunks(width));
+        let worker = self.worker.as_ref();
+        let result = Self::compress(groups, worker, self.ceiling, limit);
+        let result = result.and_then(|picture| {
+            if matches!(picture, Picture::Oversize) {
+                return Ok(picture);
+            }
+            for track in active.iter() {
+                let codec = track.stream.as_ref().expect("prepared video track");
+                write(track.rect, codec)?;
+            }
+            Ok(picture)
+        });
+        if !matches!(result, Ok(Picture::Keyframe | Picture::Predicted)) {
+            for track in active {
+                track.stream = None;
+            }
+        }
+        result
+    }
+
+    fn compress<'a>(
+        groups: impl Iterator<Item = (&'a mut [Track], &'a [VideoFrame<'a>])>,
+        worker: Option<&Worker>,
+        ceiling: u8,
+        limit: usize,
+    ) -> Result<Picture> {
+        let mut key = true;
+        let mut bytes = 0;
+        for (group, inputs) in groups {
+            let (primary, rest) = group.split_first_mut().unwrap();
+            let mut other = rest.first_mut().zip(worker);
+            if let Some((track, worker)) = other.as_mut() {
+                worker.submit(track, &inputs[1])?;
+            }
+            let main = primary.prepare(&inputs[0]);
+            let main = main.and_then(|input| primary.compress(input, ceiling));
+            if let Some((track, worker)) = other {
+                let (size, independent) = worker.collect(track)?;
+                key &= independent;
+                bytes += size;
+            }
+            let (size, independent) = main?;
+            key &= independent;
+            bytes += size;
+            if bytes > limit {
+                return Ok(Picture::Oversize);
+            }
+        }
+        Ok(if key {
+            Picture::Keyframe
+        } else {
+            Picture::Predicted
+        })
     }
 }

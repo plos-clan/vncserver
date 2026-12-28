@@ -35,9 +35,17 @@ impl<'a> Updates<'a> {
         (updates, sender)
     }
 
-    pub async fn run(mut self, mut renderer: Box<Renderer>) -> io::Result<()> {
+    pub async fn run(mut self, renderer: Box<Renderer>) -> io::Result<()> {
+        let rendering = self.rendering.clone();
+        tokio::select! {
+            result = self.serve(renderer) => result,
+            stopped = rendering.pace() => stopped,
+        }
+    }
+
+    async fn serve(&mut self, mut renderer: Box<Renderer>) -> io::Result<()> {
         loop {
-            let changed = self.rendering.changed(&renderer);
+            let changed = self.rendering.changed(&mut renderer);
             tokio::select! {
                 Some(reply) = self.replies.recv() => self.write_reply(reply).await?,
                 packet = self.clipboard.recv() => self.clipboard(packet).await?,
@@ -59,6 +67,7 @@ impl<'a> Updates<'a> {
         if let Some(frame) = renderer.transmission.take() {
             let mut media = self.rendering.media.lock().unwrap();
             media.enqueue(frame, &mut renderer.output);
+            self.rendering.packets.notify_one();
             return Ok(renderer);
         }
         if renderer.output.is_empty() {
@@ -76,7 +85,7 @@ impl<'a> Updates<'a> {
         let size = bytes + ServerReply::PROBE_BYTES;
         let delivery = &self.rendering.delivery;
         loop {
-            if delivery.lock().unwrap().permits(flow, size) {
+            if size <= delivery.lock().unwrap().credit(flow) {
                 return None;
             }
             tokio::select! {

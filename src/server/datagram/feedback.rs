@@ -28,6 +28,7 @@ pub(super) enum Recovery<'a> {
 pub(super) struct Report<'a> {
     pub ack: u64,
     pub delay: Duration,
+    pub span: Duration,
     pub fence: u64,
     pub loss: f64,
     pub history: &'a [u8],
@@ -36,11 +37,12 @@ pub(super) struct Report<'a> {
 
 impl<'a> Report<'a> {
     pub fn read(mut data: &'a [u8]) -> Option<Self> {
-        if data.len() < 31 {
+        if data.len() < 35 {
             return None;
         }
         let ack = data.get_u64();
         let delay = Duration::from_micros(data.get_u32().into());
+        let span = Duration::from_micros(data.get_u32().into());
         let fence = data.get_u64();
         let loss = f64::from(data.get_u8()) / 255.0;
         let length = usize::from(data.get_u16());
@@ -64,6 +66,7 @@ impl<'a> Report<'a> {
         Some(Self {
             ack,
             delay,
+            span,
             fence,
             loss,
             history,

@@ -6,7 +6,6 @@ mod datagram;
 mod delivery;
 mod delta;
 pub mod framebuffer;
-mod motion;
 pub mod protocol;
 mod render;
 mod updates;

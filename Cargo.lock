@@ -559,16 +559,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "openh264"
-version = "0.9.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a30840cd2b2cd6ae39af2544f66adf55357f68e0e4938a096fe0e9f8f412b59"
-dependencies = [
- "openh264-sys2",
- "wide",
-]
-
-[[package]]
 name = "openh264-sys2"
 version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -983,7 +973,6 @@ dependencies = [
  "libc",
  "linux-raw-sys",
  "memmap2",
- "openh264",
  "openh264-sys2",
  "reed-solomon-simd",
  "rustix",
@@ -994,6 +983,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "wide",
  "xkbcommon",
  "yuv",
  "zstd-safe",

@@ -1,13 +1,22 @@
+#[cfg(test)]
+mod tests;
+
 mod bands;
 mod cost;
+mod map;
 mod scroll;
 
-use std::time::Instant;
+use map::DamageMap;
+pub(super) use map::Zone;
+use smallvec::SmallVec;
+use std::cell::OnceCell;
+use std::time::{Duration, Instant};
 
 use cost::Cost;
 pub(super) use scroll::CopyRect;
 use scroll::ScrollSearch;
 
+use super::areas::{Areas, Merge};
 use super::protocol::FrameUpdate;
 use crate::encoding::{Fidelity, Image, Rgba};
 use crate::rect::Rect;
@@ -16,41 +25,84 @@ use crate::rect::Rect;
 struct ReferencePixel(u32);
 
 impl ReferencePixel {
-    const KNOWN: u32 = 1 << 24;
-    const VIDEO: u32 = 1 << 25;
-    const APPROXIMATE: u32 = 1 << 26;
+    const RGB: u32 = 0x00ff_ffff;
+    const KNOWN: u32 = Fidelity::Exact as u32;
+    const LOSSY: u32 = Self::KNOWN ^ Fidelity::Video as u32;
+    const MISSING_VIDEO: u32 = 0x0300_0000;
+    const SOURCE: u32 = Self::RGB | (1 << 24);
 
-    fn matches(self, pixel: [u8; 4]) -> bool {
-        let rgb = u32::from_le_bytes(pixel) & 0x00ff_ffff;
-        self.0 & !(Self::VIDEO | Self::APPROXIMATE) == rgb | Self::KNOWN
+    fn identical(old: &[Self], pixels: &[Rgba]) -> bool {
+        let (words, rest) = old.as_chunks::<16>();
+        let (blocks, tail) = pixels.as_chunks::<16>();
+        let equal = words
+            .iter()
+            .zip(blocks)
+            .all(|(row, block)| row.map(|p| p.0.to_le_bytes()) == *block);
+        equal && rest.iter().zip(tail).all(|(p, &pixel)| p.reusable(pixel))
+    }
+
+    fn matches(self, pixel: Rgba) -> bool {
+        self.0 | Self::LOSSY == u32::from_le_bytes(pixel) | Self::KNOWN
+    }
+
+    fn reusable(self, pixel: Rgba) -> bool {
+        self.0 == u32::from_le_bytes(pixel) | Self::KNOWN
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Source {
-    Desktop(Fidelity),
-    Video,
+struct Repair {
+    regions: Areas,
+    due: Instant,
 }
 
 #[derive(Default)]
 pub(super) struct Delta {
     bounds: Rect,
     pixels: Vec<ReferencePixel>,
+    repairs: SmallVec<[Repair; 4]>,
     pub cost: Cost,
+    pub patches: Cost,
+    pub photos: Cost,
+    pub refinement: Cost,
 }
 
 impl Delta {
+    pub fn scan<'a>(&'a self, region: Rect, image: Image<'a>) -> Scan<'a> {
+        debug_assert_eq!(region.intersect(self.bounds), Some(region));
+        debug_assert_eq!((region.width, region.height), (image.width, image.height));
+        Scan {
+            delta: self,
+            region,
+            image,
+            candidate: OnceCell::new(),
+        }
+    }
+
     pub fn invalidate(&mut self) {
         self.bounds = Rect::default();
+        self.repairs.clear();
         self.cost = Cost::default();
+        self.patches = Cost::default();
+        self.photos = Cost::default();
+        self.refinement = Cost::default();
     }
 
     pub fn forget(&mut self, region: Rect) {
         let Some(rect) = region.intersect(self.bounds) else {
             return;
         };
+        self.settle(rect);
         for row in self.rows(rect) {
-            row.fill(ReferencePixel::default());
+            for pixel in row {
+                let quality = pixel.0 & ReferencePixel::KNOWN;
+                let video = quality == Fidelity::Video as u32;
+                let mask = if video || quality == ReferencePixel::MISSING_VIDEO {
+                    ReferencePixel::RGB | ReferencePixel::MISSING_VIDEO
+                } else {
+                    ReferencePixel::SOURCE
+                };
+                pixel.0 &= mask;
+            }
         }
     }
 
@@ -65,6 +117,7 @@ impl Delta {
 
     pub fn apply_copy(&mut self, copy: &CopyRect) {
         let target = copy.target;
+        self.settle(target);
         let stride = usize::from(self.bounds.width);
         let offset = |x, y| usize::from(y) * stride + usize::from(x);
         let from = offset(copy.source.x, copy.source.y);
@@ -96,41 +149,84 @@ impl Delta {
         self.pixels.resize(bounds.area(), ReferencePixel::default());
     }
 
-    pub fn restore_detail(&mut self, region: Rect) -> bool {
-        let mut changed = false;
-        for pixel in self.rows(region).flatten() {
-            if pixel.0 & (ReferencePixel::VIDEO | ReferencePixel::APPROXIMATE) != 0 {
-                *pixel = ReferencePixel::default();
-                changed = true;
-            }
+    pub fn deadline(&self, viewport: Rect) -> Option<Instant> {
+        self.repairs
+            .iter()
+            .filter(|r| {
+                r.regions
+                    .iter()
+                    .any(|&area| area.intersect(viewport).is_some())
+            })
+            .map(|r| r.due)
+            .min()
+    }
+
+    pub fn collect_due(&self, viewport: Rect, budget: usize, output: &mut Vec<Rect>) {
+        let now = Instant::now();
+        for repair in self.repairs.iter().filter(|r| r.due <= now) {
+            let visible = repair.regions.iter().filter_map(|r| r.intersect(viewport));
+            output.extend(visible);
         }
-        changed
+        output.sort_unstable_by_key(|r| r.area());
+        let mut room = self.refinement.capacity(budget);
+        for (index, rect) in output.iter_mut().enumerate() {
+            if rect.area() <= room {
+                room -= rect.area();
+                continue;
+            }
+            if index == 0 {
+                let width = usize::from(rect.width).min(room);
+                rect.width = width as u16;
+                rect.height = (room / width) as u16;
+            }
+            output.truncate(index.max(1));
+            break;
+        }
+    }
+
+    fn settle(&mut self, region: Rect) {
+        self.repairs.retain_mut(|repair| {
+            repair.regions.subtract(region);
+            !repair.regions.is_empty()
+        });
+    }
+
+    pub fn refine(&mut self, regions: Areas, delay: Duration) {
+        if regions.is_empty() {
+            return;
+        }
+        let due = Instant::now() + delay;
+        self.repairs.push(Repair { regions, due });
     }
 
     pub fn remember<'a>(
         &mut self,
         region: Rect,
         rows: impl Iterator<Item = &'a [Rgba]>,
-        source: Source,
+        fidelity: Fidelity,
     ) {
-        let flag = match source {
-            Source::Desktop(Fidelity::Exact) => ReferencePixel::KNOWN,
-            Source::Desktop(Fidelity::Approximate) => {
-                ReferencePixel::KNOWN | ReferencePixel::APPROXIMATE
-            }
-            Source::Video => ReferencePixel::KNOWN | ReferencePixel::VIDEO,
+        let flag = fidelity as u32;
+        let store = |pixel| {
+            let rgb = u32::from_le_bytes(pixel) & ReferencePixel::RGB;
+            ReferencePixel(rgb | flag)
         };
         for (row, previous) in rows.zip(self.rows(region)) {
-            for (&pixel, old) in row.iter().zip(previous) {
-                let rgb = u32::from_le_bytes(pixel) & 0x00ff_ffff;
-                *old = ReferencePixel(rgb | flag);
+            let (src, tail) = row.as_chunks::<16>();
+            let (dst, rest) = previous.as_chunks_mut::<16>();
+            for (block, out) in src.iter().zip(dst) {
+                *out = block.map(store);
+            }
+            for (&pixel, old) in tail.iter().zip(rest) {
+                *old = store(pixel);
             }
         }
+        self.settle(region);
     }
 }
 
 #[derive(Default)]
 pub(super) struct Changes {
+    pub map: DamageMap,
     pub original: Vec<Rect>,
     pub patches: Vec<Rect>,
     pub copies: Vec<CopyRect>,
@@ -138,23 +234,37 @@ pub(super) struct Changes {
 
 pub(super) struct Scan<'a> {
     pub delta: &'a Delta,
+    candidate: OnceCell<Option<CopyRect>>,
     pub image: Image<'a>,
     pub region: Rect,
 }
 
 impl Scan<'_> {
-    pub fn detect(&self, changes: &mut Changes, refresh: Option<Rect>) -> Option<Rect> {
+    pub fn shift(&self, changes: &mut Changes) -> Option<CopyRect> {
+        let search = self.search(self.region);
+        let candidate = *self.candidate.get_or_init(|| search.candidate());
+        let copy = search.exact(candidate?)?;
+        let bounds = Rect::new(0, 0, self.region.width, self.region.height);
+        let target = copy.target.relative_to(self.region);
+        changes.patches.clear();
+        for band in bounds.without(target) {
+            self.changed(band.translated(self.region), band, &mut changes.patches);
+        }
+        self.merge(&mut changes.patches);
+        Some(copy)
+    }
+
+    pub fn locate(&self, changes: &mut Changes, crop: Rect, solid: bool) {
         changes.original.clear();
         changes.copies.clear();
         changes.patches.clear();
-        let local = Rect::new(0, 0, self.region.width, self.region.height);
-        if refresh.and_then(|area| area.intersect(self.region)) == Some(self.region) {
-            changes.original.push(local);
-            return Some(self.region);
+        if solid {
+            changes.original.push(crop);
+            return;
         }
-        self.changed(self.region, local, &mut changes.original);
-        let bounds = changes.original.iter().copied().reduce(Rect::union)?;
-        Some(bounds.translated(self.region))
+        for row in changes.map.spans(crop) {
+            self.add_row(&mut changes.original, row);
+        }
     }
 
     pub fn scroll(&self, changes: &mut Changes, bounds: Rect, deadline: Instant) -> bool {
@@ -163,7 +273,13 @@ impl Scan<'_> {
         if cost.merge(bounds.area(), bytes) || Instant::now() >= deadline {
             return false;
         }
-        let scroll = self.search(bounds).find();
+        let search = self.search(bounds);
+        let candidate = if bounds == self.region {
+            *self.candidate.get_or_init(|| search.candidate())
+        } else {
+            search.candidate()
+        };
+        let scroll = candidate.and_then(|copy| search.find(copy));
         let vertical = scroll
             .as_ref()
             .is_some_and(|(c, _)| c.source.y != c.target.y);
@@ -194,7 +310,7 @@ impl Scan<'_> {
 
     fn search(&self, bounds: Rect) -> ScrollSearch<'_> {
         let stride = usize::from(self.delta.bounds.width);
-        let pitch = usize::from(self.region.width);
+        let pitch = self.image.pitch;
         let crop = bounds.relative_to(self.region);
         let offset = usize::from(bounds.y) * stride + usize::from(bounds.x);
         let start = usize::from(crop.y) * pitch + usize::from(crop.x);
@@ -250,11 +366,8 @@ impl Scan<'_> {
         {
             let union = band.union(row);
             let extra = union.area() - band.area() - row.area();
-            if self
-                .delta
-                .cost
-                .merge(extra, FrameUpdate::RECTANGLE_HEADER_BYTES)
-            {
+            let cost = &self.delta.cost;
+            if cost.merge(extra, FrameUpdate::RECTANGLE_HEADER_BYTES) {
                 *patches.last_mut().unwrap() = union;
                 return;
             }
