@@ -1,27 +1,32 @@
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_shm::{Format, WlShm};
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
-use wayland_protocols::ext::image_capture_source::v1::client::{
+pub(super) use wayland_protocols::ext::image_capture_source::v1::client::{
     ext_image_capture_source_v1::ExtImageCaptureSourceV1,
     ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
 };
-use wayland_protocols::ext::image_copy_capture::v1::client::{
-    ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1, FailureReason},
-    ext_image_copy_capture_manager_v1::{
-        ExtImageCopyCaptureManagerV1, Options as ExtCaptureOptions,
-    },
-    ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
+pub(super) use wayland_protocols::ext::image_copy_capture::v1::client::{
+    ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1,
+    ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
+    ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
 };
-use wayland_protocols_wlr::screencopy::v1::client::{
-    zwlr_screencopy_frame_v1::{self, Flags as WlrFrameFlags, ZwlrScreencopyFrameV1},
+use wayland_protocols::ext::image_copy_capture::v1::client::{
+    ext_image_copy_capture_frame_v1::{self, FailureReason},
+    ext_image_copy_capture_manager_v1::Options as ExtCaptureOptions,
+    ext_image_copy_capture_session_v1,
+};
+use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
+    self, Flags as WlrFrameFlags,
+};
+pub(super) use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
 use super::Capture;
 use super::buffer::{Layout, ShmBuffer};
-use super::session::ActiveOutput;
 
 pub(super) enum Backend {
     Ext(
@@ -29,39 +34,6 @@ pub(super) enum Backend {
         ExtOutputImageCaptureSourceManagerV1,
     ),
     Wlr(ZwlrScreencopyManagerV1),
-}
-
-pub(super) enum Session {
-    Ext(ExtSession),
-    Wlr(WlrSession),
-}
-
-#[derive(Default)]
-struct Constraints {
-    size: [u32; 2],
-    format: Option<Format>,
-}
-
-impl Constraints {
-    fn layout(self) -> Option<Layout> {
-        let stride = self.size[0].checked_mul(4)?;
-        Layout::new(self.size, stride, self.format?)
-    }
-}
-
-pub(super) struct ExtSession {
-    proxy: ExtImageCopyCaptureSessionV1,
-    frame: Option<ExtImageCopyCaptureFrameV1>,
-    pending: Constraints,
-    layout: Option<Layout>,
-    rejected: Option<Layout>,
-}
-
-pub(super) struct WlrSession {
-    manager: ZwlrScreencopyManagerV1,
-    frame: Option<ZwlrScreencopyFrameV1>,
-    offer: Option<Layout>,
-    inverted: bool,
 }
 
 impl Backend {
@@ -97,8 +69,34 @@ impl Backend {
     }
 }
 
+pub(super) enum Session {
+    Ext(ExtSession),
+    Wlr(WlrSession),
+}
+
+#[derive(Default)]
+struct Constraints {
+    size: [u32; 2],
+    format: Option<Format>,
+}
+
+impl Constraints {
+    fn layout(self) -> Option<Layout> {
+        let stride = self.size[0].checked_mul(4)?;
+        Layout::new(self.size, stride, self.format?)
+    }
+}
+
+pub(super) struct ExtSession {
+    proxy: ExtImageCopyCaptureSessionV1,
+    frame: Option<ExtImageCopyCaptureFrameV1>,
+    pending: Constraints,
+    layout: Option<Layout>,
+    rejected: Option<Layout>,
+}
+
 impl ExtSession {
-    fn request(
+    pub(super) fn request(
         &mut self,
         buffer: &mut Option<ShmBuffer>,
         shm: &WlShm,
@@ -128,71 +126,14 @@ impl Drop for ExtSession {
     }
 }
 
-impl WlrSession {
-    fn new(manager: ZwlrScreencopyManagerV1) -> Self {
-        Self {
-            manager,
-            frame: None,
-            offer: None,
-            inverted: false,
-        }
-    }
-
-    fn copy(
-        &mut self,
-        buffer: &mut Option<ShmBuffer>,
-        shm: &WlShm,
-        queue: &QueueHandle<Capture>,
-    ) -> bool {
-        let (Some(frame), Some(layout)) = (&self.frame, self.offer.take()) else {
-            return false;
-        };
-        let buffer = ShmBuffer::prepare(buffer, layout, shm, queue);
-        if buffer.orientation.is_some() {
-            frame.copy_with_damage(&buffer.proxy);
-        } else {
-            frame.copy(&buffer.proxy);
-        }
-        true
-    }
-}
-
-impl Drop for WlrSession {
-    fn drop(&mut self) {
-        if let Some(frame) = self.frame.take() {
-            frame.destroy();
-        }
-    }
-}
-
-impl ActiveOutput {
-    pub fn request(&mut self, shm: &WlShm, queue: &QueueHandle<Capture>) {
-        match &mut self.session {
-            Session::Ext(ext) => ext.request(&mut self.buffer, shm, queue),
-            Session::Wlr(wlr) if wlr.frame.is_none() => {
-                wlr.offer = None;
-                wlr.inverted = false;
-                let frame = wlr.manager.capture_output(1, &self.output.proxy, queue, ());
-                wlr.frame = Some(frame);
-            }
-            _ => {}
-        }
-    }
-}
-
-delegate_noop!(Capture: ignore ExtImageCopyCaptureManagerV1);
-delegate_noop!(Capture: ignore ExtOutputImageCaptureSourceManagerV1);
-delegate_noop!(Capture: ignore ExtImageCaptureSourceV1);
-delegate_noop!(Capture: ignore ZwlrScreencopyManagerV1);
-
-impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for Capture {
+impl Dispatch<ExtImageCopyCaptureSessionV1, (), Capture> for ExtSession {
     fn event(
-        capture: &mut Self,
+        capture: &mut Capture,
         proxy: &ExtImageCopyCaptureSessionV1,
         event: ext_image_copy_capture_session_v1::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        _: &QueueHandle<Capture>,
     ) {
         use ext_image_copy_capture_session_v1::Event;
         let Some(active) = &mut capture.active else {
@@ -228,14 +169,14 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for Capture {
     }
 }
 
-impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for Capture {
+impl Dispatch<ExtImageCopyCaptureFrameV1, (), Capture> for ExtSession {
     fn event(
-        capture: &mut Self,
+        capture: &mut Capture,
         frame: &ExtImageCopyCaptureFrameV1,
         event: ext_image_copy_capture_frame_v1::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        _: &QueueHandle<Capture>,
     ) {
         use ext_image_copy_capture_frame_v1::Event;
         let Some(active) = &mut capture.active else {
@@ -273,14 +214,67 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for Capture {
     }
 }
 
-impl Dispatch<ZwlrScreencopyFrameV1, ()> for Capture {
+pub(super) struct WlrSession {
+    manager: ZwlrScreencopyManagerV1,
+    frame: Option<ZwlrScreencopyFrameV1>,
+    offer: Option<Layout>,
+    inverted: bool,
+}
+
+impl WlrSession {
+    fn new(manager: ZwlrScreencopyManagerV1) -> Self {
+        Self {
+            manager,
+            frame: None,
+            offer: None,
+            inverted: false,
+        }
+    }
+
+    pub(super) fn request(&mut self, output: &WlOutput, queue: &QueueHandle<Capture>) {
+        if self.frame.is_some() {
+            return;
+        }
+        self.offer = None;
+        self.inverted = false;
+        self.frame = Some(self.manager.capture_output(1, output, queue, ()));
+    }
+
+    fn copy(
+        &mut self,
+        buffer: &mut Option<ShmBuffer>,
+        shm: &WlShm,
+        queue: &QueueHandle<Capture>,
+    ) -> bool {
+        let (Some(frame), Some(layout)) = (&self.frame, self.offer.take()) else {
+            return false;
+        };
+        let buffer = ShmBuffer::prepare(buffer, layout, shm, queue);
+        if buffer.orientation.is_some() {
+            frame.copy_with_damage(&buffer.proxy);
+        } else {
+            frame.copy(&buffer.proxy);
+        }
+        true
+    }
+}
+
+impl Drop for WlrSession {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            frame.destroy();
+        }
+    }
+}
+
+impl Dispatch<ZwlrScreencopyFrameV1, (), Capture> for WlrSession {
     fn event(
-        capture: &mut Self,
+        capture: &mut Capture,
         frame: &ZwlrScreencopyFrameV1,
         event: zwlr_screencopy_frame_v1::Event,
         _: &(),
         _: &Connection,
-        queue: &QueueHandle<Self>,
+        queue: &QueueHandle<Capture>,
     ) {
         use zwlr_screencopy_frame_v1::Event;
         let Some(active) = &mut capture.active else {

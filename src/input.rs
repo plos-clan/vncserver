@@ -59,17 +59,6 @@ impl Input {
     }
 }
 
-struct Keyboard<'a> {
-    device: UinputDevice,
-    keymap: &'a KeyMap,
-    pressed_keys: HashMap<usize, HashMap<u32, &'a KeyRoute>>,
-    active_keycodes: Vec<usize>,
-}
-
-struct KeyMap {
-    routes: HashMap<u32, KeyRoute>,
-}
-
 #[derive(Clone)]
 struct KeyRoute {
     keycode: u32,
@@ -92,6 +81,13 @@ impl KeyRoute {
             self.keycode,
         )
     }
+}
+
+struct Keyboard<'a> {
+    device: UinputDevice,
+    keymap: &'a KeyMap,
+    pressed_keys: HashMap<usize, HashMap<u32, &'a KeyRoute>>,
+    active_keycodes: Vec<usize>,
 }
 
 impl Keyboard<'_> {
@@ -139,6 +135,10 @@ impl Keyboard<'_> {
             self.device.key(code, pressed);
         }
     }
+}
+
+struct KeyMap {
+    routes: HashMap<u32, KeyRoute>,
 }
 
 impl KeyMap {

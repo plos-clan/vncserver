@@ -14,15 +14,10 @@ pub(in crate::server) enum Traffic {
     Keyframe,
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::server) struct Plan {
-    pub budget: Budget,
-    pub key_bytes: usize,
-    pub page_bytes: usize,
-    pub ordered: bool,
-    clock: LinkClock,
-    queued: Duration,
-    pub(super) protection: Protection,
+pub(super) struct Timing {
+    pub captured: Instant,
+    pub span: Duration,
+    pub expires: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -33,12 +28,6 @@ pub(super) struct LinkClock {
     pub burst_rate: f64,
     pub recovery: Duration,
     pub processing: Duration,
-}
-
-pub(super) struct Timing {
-    pub captured: Instant,
-    pub span: Duration,
-    pub expires: Instant,
 }
 
 impl LinkClock {
@@ -84,6 +73,17 @@ impl LinkClock {
             protection,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::server) struct Plan {
+    pub budget: Budget,
+    pub key_bytes: usize,
+    pub page_bytes: usize,
+    pub ordered: bool,
+    clock: LinkClock,
+    queued: Duration,
+    pub(super) protection: Protection,
 }
 
 impl Plan {

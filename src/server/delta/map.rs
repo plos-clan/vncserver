@@ -71,15 +71,6 @@ impl Cell {
     }
 }
 
-#[derive(Default)]
-pub(in crate::server) struct DamageMap {
-    cells: Vec<Cell>,
-    pitch: usize,
-    stack: Vec<Rect>,
-    columns: Vec<u16>,
-    rows: Vec<u16>,
-}
-
 pub(in crate::server) struct Zone {
     pub rect: Rect,
     pub changed: usize,
@@ -124,6 +115,15 @@ impl Axis {
             solid: end - start == occupied,
         })
     }
+}
+
+#[derive(Default)]
+pub(in crate::server) struct DamageMap {
+    cells: Vec<Cell>,
+    pitch: usize,
+    stack: Vec<Rect>,
+    columns: Vec<u16>,
+    rows: Vec<u16>,
 }
 
 impl DamageMap {

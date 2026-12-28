@@ -5,8 +5,6 @@ use crate::rect::Rect;
 
 pub(super) const MAX_DAMAGE: usize = 32;
 
-pub(super) type Areas = SmallVec<[Rect; 4]>;
-
 pub(super) struct Columns {
     pub occupied: SmallVec<[bool; 64]>,
     width: usize,
@@ -40,6 +38,8 @@ pub(super) trait Merge {
     fn overlaps(&self, other: &Self) -> bool;
     fn covers(&self, rect: Rect) -> bool;
 }
+
+pub(super) type Areas = SmallVec<[Rect; 4]>;
 
 impl Merge for Areas {
     fn add(&mut self, mut rect: Rect) {

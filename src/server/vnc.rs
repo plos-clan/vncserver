@@ -11,9 +11,9 @@ use tokio::task::JoinSet;
 use super::Framebuffer;
 use super::audit::{Audit, AuditOutput};
 use super::auth::VncAuth;
+use super::client::Client;
 use super::datagram::Hub;
 use super::protocol::CLIPBOARD_BYTES;
-use crate::rect::Rect;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServerEvent {
@@ -44,41 +44,10 @@ pub(super) struct Shared {
     pub framebuffer: Framebuffer,
     pub name: String,
     pub auth: Option<VncAuth>,
-    clients: Mutex<HashMap<usize, oneshot::Sender<()>>>,
+    pub clients: Mutex<HashMap<usize, oneshot::Sender<()>>>,
     next_id: AtomicUsize,
     pub workers: Arc<Semaphore>,
     pub events: mpsc::UnboundedSender<ServerEvent>,
-}
-
-pub(super) struct Client {
-    pub shared: Arc<Shared>,
-    pub id: usize,
-    pub audit: Audit,
-    pub hub: Option<Arc<Hub>>,
-    connected: bool,
-}
-
-impl Client {
-    pub fn connected(&mut self, shared: u8, bounds: Rect) {
-        self.audit.connected(shared, bounds);
-        self.connected = true;
-        let event = ServerEvent::ClientConnected { client_id: self.id };
-        let _ = self.shared.events.send(event);
-    }
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.shared
-            .clients
-            .lock()
-            .expect("clients")
-            .remove(&self.id);
-        if self.connected {
-            let event = ServerEvent::ClientDisconnected { client_id: self.id };
-            let _ = self.shared.events.send(event);
-        }
-    }
 }
 
 pub struct VncServer {
@@ -183,12 +152,6 @@ impl VncServer {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("client ID exhausted");
         let clipboard = self.clipboard.subscribe();
-        let (close, closed) = oneshot::channel();
-        self.shared
-            .clients
-            .lock()
-            .expect("clients")
-            .insert(id, close);
         let audit = Audit::new(
             self.audit.clone(),
             id,
@@ -196,13 +159,7 @@ impl VncServer {
             stream.local_addr().ok(),
             self.shared.auth.is_some(),
         );
-        let client = Client {
-            shared: self.shared.clone(),
-            id,
-            hub,
-            audit,
-            connected: false,
-        };
+        let (client, closed) = Client::register(self.shared.clone(), id, hub, audit);
         tasks.spawn(async move {
             tokio::select! {
                 () = client.run(stream, clipboard) => {}

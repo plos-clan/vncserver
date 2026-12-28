@@ -168,21 +168,24 @@ impl PixelFormat {
             out.copy_from_slice(&value[offset..offset + N]);
         }
     }
-}
 
-impl Region<'_> {
-    pub fn raw(self, format: PixelFormat, room: usize, output: &mut BytesMut) -> Encoded {
-        let bytes = self.rect.area() * usize::from(format.width as u8 / 8);
-        if bytes + 4 > room {
+    pub(super) fn raw(
+        self,
+        region: Region<'_>,
+        remaining: usize,
+        output: &mut BytesMut,
+    ) -> Encoded {
+        let bytes = region.rect.area() * usize::from(self.width as u8 / 8);
+        if bytes + 4 > remaining {
             return Encoded::Full;
         }
         output.reserve(4 + bytes);
         output.put_i32(Still::Raw.id());
-        if let Some(pixels) = self.contiguous() {
-            format.translate(pixels, output);
+        if let Some(pixels) = region.contiguous() {
+            self.translate(pixels, output);
         } else {
-            for row in self.image.rows(self.rect) {
-                format.translate(row, output);
+            for row in region.image.rows(region.rect) {
+                self.translate(row, output);
             }
         }
         Encoded::Written(Fidelity::Exact)

@@ -5,22 +5,50 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::ReadHalf;
-use tokio::sync::{broadcast::Receiver, mpsc};
+use tokio::sync::{broadcast::Receiver, mpsc, oneshot};
 
+use super::audit::Audit;
+use super::damage::Interaction;
 use super::datagram::{BODY, Command, Hub, Packet};
 use super::delivery::{Delivery, Transport};
-use super::framebuffer::Interaction;
 use super::protocol::{ClientMessage, DisplayCommand, PROTOCOL_VERSION, ServerReply};
-use super::render::{Renderer, Rendering};
+use super::render::{Renderer, Scheduler};
 use super::updates::Updates;
-use super::vnc::{Client, ServerEvent};
+use super::vnc::{ServerEvent, Shared};
 use crate::encoding::PixelFormat;
+use crate::rect::Rect;
+
+pub(super) struct Client {
+    shared: Arc<Shared>,
+    id: usize,
+    audit: Audit,
+    hub: Option<Arc<Hub>>,
+    connected: bool,
+}
 
 impl Client {
+    pub fn register(
+        shared: Arc<Shared>,
+        id: usize,
+        hub: Option<Arc<Hub>>,
+        audit: Audit,
+    ) -> (Self, oneshot::Receiver<()>) {
+        let (close, closed) = oneshot::channel();
+        shared.clients.lock().expect("clients").insert(id, close);
+        let client = Self {
+            shared,
+            id,
+            hub,
+            audit,
+            connected: false,
+        };
+        (client, closed)
+    }
+
     pub async fn run(mut self, mut stream: TcpStream, clipboard: Receiver<Bytes>) {
         let mut buffer = BytesMut::new();
         let init = self.handshake(&mut stream, &mut buffer).await;
-        let (rendering, renderer) = match init {
+        let (scheduler, renderer) = match init {
             Ok(session) => session,
             Err(error) => {
                 self.audit.close(Some(&error), "handshake_error");
@@ -28,11 +56,11 @@ impl Client {
             }
         };
         let (reader, writer) = stream.split();
-        let (updates, replies) = Updates::new(writer, rendering.clone(), clipboard);
+        let (updates, replies) = Updates::new(writer, scheduler.clone(), clipboard);
         let mut input = Input {
             reader,
             client: &self,
-            control: &rendering,
+            control: &scheduler,
             replies,
             route: Route::Waiting,
             reliable: Cursor::default(),
@@ -51,7 +79,7 @@ impl Client {
         &mut self,
         stream: &mut TcpStream,
         buffer: &mut BytesMut,
-    ) -> io::Result<(Arc<Rendering>, Box<Renderer>)> {
+    ) -> io::Result<(Arc<Scheduler>, Box<Renderer>)> {
         Transport::configure(stream)?;
         self.negotiate(stream).await?;
         self.audit.phase = "client_init";
@@ -73,14 +101,14 @@ impl Client {
         let socket = socket2::SockRef::from(&*stream);
         let segment = (socket.tcp_mss()? as usize).max(1);
         let delivery = Delivery::new(segment);
-        let rendering = Rendering::new(
+        let scheduler = Scheduler::new(
             desktop.framebuffer.clone(),
             desktop.workers.clone(),
             damage,
             delivery,
         );
         self.connected(shared, bounds);
-        Ok((rendering, Renderer::new(bounds)))
+        Ok((scheduler, Renderer::new(bounds)))
     }
 
     async fn negotiate(&mut self, stream: &mut TcpStream) -> io::Result<()> {
@@ -126,6 +154,27 @@ impl Client {
             "authentication failed",
         ))
     }
+
+    fn connected(&mut self, shared: u8, bounds: Rect) {
+        self.audit.connected(shared, bounds);
+        self.connected = true;
+        let event = ServerEvent::ClientConnected { client_id: self.id };
+        let _ = self.shared.events.send(event);
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.shared
+            .clients
+            .lock()
+            .expect("clients")
+            .remove(&self.id);
+        if self.connected {
+            let event = ServerEvent::ClientDisconnected { client_id: self.id };
+            let _ = self.shared.events.send(event);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -158,7 +207,7 @@ enum Incoming {
 struct Input<'a> {
     reader: ReadHalf<'a>,
     client: &'a Client,
-    control: &'a Rendering,
+    control: &'a Scheduler,
     replies: mpsc::Sender<ServerReply>,
     route: Route,
     reliable: Cursor,

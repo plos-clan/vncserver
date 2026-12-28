@@ -43,12 +43,68 @@ impl Stream {
         }
         let mut level = WELS_LOG_ERROR;
         stream.option(ENCODER_OPTION_TRACE_LEVEL, &mut level)?;
-        rate.configure(&mut config, yuv, max_qp);
+        Self::configure(&mut config, yuv, rate, max_qp);
         let status = unsafe { api.InitializeExt.unwrap()(raw, &config) };
         if status != 0 {
             return Err(Error::other("OpenH264 initialization failed"));
         }
         Ok(stream)
+    }
+
+    fn configure(
+        config: &mut SEncParamExt,
+        samples: &Samples<'_>,
+        rate: &VideoBudget,
+        ceiling: u8,
+    ) {
+        let width = samples.pitch;
+        let height = samples.rows;
+        let area = f64::from(width * height);
+        let density = area / rate.target.max(1) as f64;
+        let intra = area / rate.intra.max(1) as f64;
+        let floor = 30.0 + 5.0 * (intra / 12.0).log2();
+        let predicted = 26.0 + 5.0 * (density / 7.0).log2();
+        let minimum = (floor.ceil() as u8).clamp(ceiling - 14, ceiling);
+        let maximum = (predicted.round() as u8).clamp(minimum, ceiling);
+        config.iUsageType = CAMERA_VIDEO_REAL_TIME;
+        config.iPicWidth = width;
+        config.iPicHeight = height;
+        config.iRCMode = RC_BUFFERBASED_MODE;
+        config.iTargetBitrate =
+            (rate.target.saturating_mul(8 * 30)).clamp(1, i32::MAX as usize) as i32;
+        config.fMaxFrameRate = 30.0;
+        config.iMinQp = minimum.into();
+        config.iMaxQp = maximum.into();
+        config.iMultipleThreadIdc = rate.threads;
+        config.iComplexityMode = LOW_COMPLEXITY;
+        config.eSpsPpsIdStrategy = CONSTANT_ID;
+        config.bEnableFrameSkip = false;
+        config.bEnableSceneChangeDetect = false;
+        config.bEnableAdaptiveQuant = false;
+        config.bEnableBackgroundDetection = false;
+        config.bEnableLongTermReference = false;
+        config.bEnableDenoise = false;
+        config.iLoopFilterDisableIdc = 0;
+        config.uiIntraPeriod = 0;
+        config.iSpatialLayerNum = 1;
+        config.iTemporalLayerNum = 1;
+        let layer = &mut config.sSpatialLayers[0];
+        layer.uiProfileIdc = PRO_BASELINE;
+        layer.iVideoWidth = width;
+        layer.iVideoHeight = height;
+        layer.fFrameRate = config.fMaxFrameRate;
+        layer.iSpatialBitrate = config.iTargetBitrate;
+        layer.iMaxSpatialBitrate = config.iTargetBitrate;
+        layer.bVideoSignalTypePresent = true;
+        layer.uiVideoFormat = VF_UNDEF as u8;
+        layer.bColorDescriptionPresent = true;
+        layer.uiColorPrimaries = CP_SMPTE170M as u8;
+        layer.uiTransferCharacteristics = TRC_SMPTE170M as u8;
+        layer.uiColorMatrix = CM_SMPTE170M as u8;
+        if rate.threads > 1 {
+            layer.sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
+            layer.sSliceArgument.uiSliceNum = rate.threads.into();
+        }
     }
 
     fn option<T>(&mut self, key: ENCODER_OPTION, value: &mut T) -> Result<()> {
@@ -137,58 +193,5 @@ impl Stream {
             return Err(Error::other("incomplete H.264 frame"));
         }
         Ok(())
-    }
-}
-
-impl VideoBudget {
-    fn configure(&self, config: &mut SEncParamExt, samples: &Samples<'_>, ceiling: u8) {
-        let width = samples.pitch;
-        let height = samples.rows;
-        let area = f64::from(width * height);
-        let density = area / self.target.max(1) as f64;
-        let intra = area / self.intra.max(1) as f64;
-        let floor = 30.0 + 5.0 * (intra / 12.0).log2();
-        let predicted = 26.0 + 5.0 * (density / 7.0).log2();
-        let minimum = (floor.ceil() as u8).clamp(ceiling - 14, ceiling);
-        let maximum = (predicted.round() as u8).clamp(minimum, ceiling);
-        config.iUsageType = CAMERA_VIDEO_REAL_TIME;
-        config.iPicWidth = width;
-        config.iPicHeight = height;
-        config.iRCMode = RC_BUFFERBASED_MODE;
-        config.iTargetBitrate =
-            (self.target.saturating_mul(8 * 30)).clamp(1, i32::MAX as usize) as i32;
-        config.fMaxFrameRate = 30.0;
-        config.iMinQp = minimum.into();
-        config.iMaxQp = maximum.into();
-        config.iMultipleThreadIdc = self.threads;
-        config.iComplexityMode = LOW_COMPLEXITY;
-        config.eSpsPpsIdStrategy = CONSTANT_ID;
-        config.bEnableFrameSkip = false;
-        config.bEnableSceneChangeDetect = false;
-        config.bEnableAdaptiveQuant = false;
-        config.bEnableBackgroundDetection = false;
-        config.bEnableLongTermReference = false;
-        config.bEnableDenoise = false;
-        config.iLoopFilterDisableIdc = 0;
-        config.uiIntraPeriod = 0;
-        config.iSpatialLayerNum = 1;
-        config.iTemporalLayerNum = 1;
-        let layer = &mut config.sSpatialLayers[0];
-        layer.uiProfileIdc = PRO_BASELINE;
-        layer.iVideoWidth = width;
-        layer.iVideoHeight = height;
-        layer.fFrameRate = config.fMaxFrameRate;
-        layer.iSpatialBitrate = config.iTargetBitrate;
-        layer.iMaxSpatialBitrate = config.iTargetBitrate;
-        layer.bVideoSignalTypePresent = true;
-        layer.uiVideoFormat = VF_UNDEF as u8;
-        layer.bColorDescriptionPresent = true;
-        layer.uiColorPrimaries = CP_SMPTE170M as u8;
-        layer.uiTransferCharacteristics = TRC_SMPTE170M as u8;
-        layer.uiColorMatrix = CM_SMPTE170M as u8;
-        if self.threads > 1 {
-            layer.sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
-            layer.sSliceArgument.uiSliceNum = self.threads.into();
-        }
     }
 }

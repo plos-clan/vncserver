@@ -168,6 +168,12 @@ struct Address {
     valid_until: Option<Instant>,
 }
 
+impl Address {
+    fn overhead(&self) -> usize {
+        if self.remote.is_ipv4() { 28 } else { 48 }
+    }
+}
+
 pub(super) struct Peer {
     hub: Arc<Hub>,
     id: u64,
@@ -180,12 +186,6 @@ pub(super) struct Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         self.hub.routes.lock().unwrap().remove(&self.id);
-    }
-}
-
-impl Address {
-    fn overhead(&self) -> usize {
-        if self.remote.is_ipv4() { 28 } else { 48 }
     }
 }
 

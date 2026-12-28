@@ -1,24 +1,22 @@
 #[cfg(test)]
 mod tests;
 
-mod bands;
 mod cost;
 mod map;
+mod scan;
 mod scroll;
 
-use map::DamageMap;
-pub(super) use map::Zone;
 use smallvec::SmallVec;
-use std::cell::OnceCell;
 use std::time::{Duration, Instant};
 
 use cost::Cost;
+use map::DamageMap;
+pub(super) use map::Zone;
+pub(super) use scan::Scan;
 pub(super) use scroll::CopyRect;
-use scroll::ScrollSearch;
 
 use super::areas::{Areas, Merge};
-use super::protocol::FrameUpdate;
-use crate::encoding::{Fidelity, Image, Rgba};
+use crate::encoding::{Fidelity, Rgba};
 use crate::rect::Rect;
 
 #[derive(Clone, Copy, Default)]
@@ -67,17 +65,6 @@ pub(super) struct Delta {
 }
 
 impl Delta {
-    pub fn scan<'a>(&'a self, region: Rect, image: Image<'a>) -> Scan<'a> {
-        debug_assert_eq!(region.intersect(self.bounds), Some(region));
-        debug_assert_eq!((region.width, region.height), (image.width, image.height));
-        Scan {
-            delta: self,
-            region,
-            image,
-            candidate: OnceCell::new(),
-        }
-    }
-
     pub fn invalidate(&mut self) {
         self.bounds = Rect::default();
         self.repairs.clear();
@@ -230,148 +217,4 @@ pub(super) struct Changes {
     pub original: Vec<Rect>,
     pub patches: Vec<Rect>,
     pub copies: Vec<CopyRect>,
-}
-
-pub(super) struct Scan<'a> {
-    pub delta: &'a Delta,
-    candidate: OnceCell<Option<CopyRect>>,
-    pub image: Image<'a>,
-    pub region: Rect,
-}
-
-impl Scan<'_> {
-    pub fn shift(&self, changes: &mut Changes) -> Option<CopyRect> {
-        let search = self.search(self.region);
-        let candidate = *self.candidate.get_or_init(|| search.candidate());
-        let copy = search.exact(candidate?)?;
-        let bounds = Rect::new(0, 0, self.region.width, self.region.height);
-        let target = copy.target.relative_to(self.region);
-        changes.patches.clear();
-        for band in bounds.without(target) {
-            self.changed(band.translated(self.region), band, &mut changes.patches);
-        }
-        self.merge(&mut changes.patches);
-        Some(copy)
-    }
-
-    pub fn locate(&self, changes: &mut Changes, crop: Rect, solid: bool) {
-        changes.original.clear();
-        changes.copies.clear();
-        changes.patches.clear();
-        if solid {
-            changes.original.push(crop);
-            return;
-        }
-        for row in changes.map.spans(crop) {
-            self.add_row(&mut changes.original, row);
-        }
-    }
-
-    pub fn scroll(&self, changes: &mut Changes, bounds: Rect, deadline: Instant) -> bool {
-        let bytes = FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
-        let cost = &self.delta.cost;
-        if cost.merge(bounds.area(), bytes) || Instant::now() >= deadline {
-            return false;
-        }
-        let search = self.search(bounds);
-        let candidate = if bounds == self.region {
-            *self.candidate.get_or_init(|| search.candidate())
-        } else {
-            search.candidate()
-        };
-        let scroll = candidate.and_then(|copy| search.find(copy));
-        let vertical = scroll
-            .as_ref()
-            .is_some_and(|(c, _)| c.source.y != c.target.y);
-        if !vertical && changes.original.len() > 1 && Instant::now() < deadline {
-            self.bands(changes, bounds, deadline);
-        }
-        if changes.copies.is_empty() {
-            let Some((copy, columns)) = scroll else {
-                return false;
-            };
-            let crop = bounds.relative_to(self.region);
-            let target = copy.target.relative_to(self.region);
-            for source in columns.bands(copy.source) {
-                let dest = source.relative_to(copy.source).translated(target);
-                self.changed(source, dest, &mut changes.patches);
-            }
-            for band in crop.without(target) {
-                self.changed(band.translated(self.region), band, &mut changes.patches);
-            }
-            changes.copies.push(copy);
-        }
-        self.merge(&mut changes.patches);
-        let area = |items: &[Rect]| items.iter().map(|r| r.area()).sum::<usize>();
-        let saved = area(&changes.original).saturating_sub(area(&changes.patches));
-        let headers = changes.copies.len() * bytes;
-        !cost.merge(saved, headers)
-    }
-
-    fn search(&self, bounds: Rect) -> ScrollSearch<'_> {
-        let stride = usize::from(self.delta.bounds.width);
-        let pitch = self.image.pitch;
-        let crop = bounds.relative_to(self.region);
-        let offset = usize::from(bounds.y) * stride + usize::from(bounds.x);
-        let start = usize::from(crop.y) * pitch + usize::from(crop.x);
-        ScrollSearch {
-            region: bounds,
-            current: &self.image.pixels[start..],
-            pitch,
-            reference: &self.delta.pixels[offset..],
-            stride,
-        }
-    }
-
-    pub fn merge(&self, bands: &mut Vec<Rect>) {
-        if bands.len() < 2 {
-            return;
-        }
-        let bounds = bands.iter().copied().reduce(Rect::union).unwrap();
-        let area: usize = bands.iter().map(|rect| rect.area()).sum();
-        let saved = bounds.area().saturating_sub(area);
-        let headers = (bands.len() - 1) * FrameUpdate::RECTANGLE_HEADER_BYTES;
-        if self.delta.cost.merge(saved, headers) {
-            bands.clear();
-            bands.push(bounds);
-        }
-    }
-
-    fn changed(&self, region: Rect, crop: Rect, patches: &mut Vec<Rect>) {
-        let width = usize::from(crop.width);
-        let stride = usize::from(self.delta.bounds.width);
-        let x = usize::from(region.x);
-        let y = usize::from(region.y);
-        let start = y * stride + x;
-        for (y, row) in self.image.rows(crop).enumerate() {
-            let offset = start + y * stride;
-            let previous = &self.delta.pixels[offset..offset + width];
-            let mut differs = row
-                .iter()
-                .zip(previous)
-                .map(|(&pixel, old)| !old.matches(pixel));
-            let Some(first) = differs.clone().position(|changed| changed) else {
-                continue;
-            };
-            let last = differs.rposition(|changed| changed).unwrap() + 1;
-            let width = (last - first) as u16;
-            let row = Rect::new(crop.x + first as u16, crop.y + y as u16, width, 1);
-            self.add_row(patches, row);
-        }
-    }
-
-    fn add_row(&self, patches: &mut Vec<Rect>, row: Rect) {
-        if let Some(band) = patches.last().copied()
-            && band.bottom() == u32::from(row.y)
-        {
-            let union = band.union(row);
-            let extra = union.area() - band.area() - row.area();
-            let cost = &self.delta.cost;
-            if cost.merge(extra, FrameUpdate::RECTANGLE_HEADER_BYTES) {
-                *patches.last_mut().unwrap() = union;
-                return;
-            }
-        }
-        patches.push(row);
-    }
 }

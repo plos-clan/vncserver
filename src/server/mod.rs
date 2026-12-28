@@ -2,6 +2,7 @@ mod areas;
 mod audit;
 mod auth;
 mod client;
+mod damage;
 mod datagram;
 mod delivery;
 mod delta;

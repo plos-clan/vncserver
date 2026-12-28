@@ -1,4 +1,5 @@
 use super::*;
+use crate::encoding::Image;
 
 struct Scene {
     bounds: Rect,
@@ -35,7 +36,7 @@ impl Scene {
     fn scan(&self) -> Scan<'_> {
         let region = self.bounds;
         let image = Image::new(&self.data, region.width, region.height).unwrap();
-        self.delta.scan(region, image)
+        Scan::new(&self.delta, region, image)
     }
 
     fn change(&mut self, area: Rect) {
@@ -101,7 +102,7 @@ fn exact_scroll_rejects_any_untrusted_origin() {
     let region = scene.bounds;
     let image = Image::new(&scroll, region.width, region.height).unwrap();
     let find = |delta: &Delta| {
-        let scan = delta.scan(region, image);
+        let scan = Scan::new(delta, region, image);
         let search = scan.search(region);
         let candidate = search.candidate().unwrap();
         let verified = search.find(candidate).map(|(copy, _)| copy.source);

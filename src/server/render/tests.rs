@@ -1,7 +1,9 @@
+use super::draft::Draft;
 use super::*;
 use crate::encoding::{ENCODING_H264, Fidelity, Image, PAGE};
 use crate::server::areas::Prediction;
 use crate::server::delivery::Budget;
+use crate::server::delta::Scan;
 use std::time::Duration;
 
 struct Display {
@@ -11,21 +13,19 @@ struct Display {
 }
 
 impl Display {
+    const BACKGROUND: [u8; 4] = [14, 15, 17, 255];
+
     fn new(width: u16, height: u16) -> Self {
         let bounds = Rect::new(0, 0, width, height);
         let mut renderer = Renderer::new(bounds);
         let codecs = [PAGE, ENCODING_H264, 1, 26, -26];
-        renderer
-            .encoder
-            .configure(None, Some(codecs.into_iter().collect()));
-        renderer.regions.push(bounds);
-        renderer.flow = Flow::Stream;
-        renderer.pixels.packed = [14, 15, 17, 255].repeat(bounds.area());
-        let image = Image::new(&renderer.pixels.packed, width, height).unwrap();
-        renderer.delta.prepare(bounds);
-        renderer
-            .delta
-            .remember(bounds, image.rows(bounds), Fidelity::Exact);
+        let Renderer { scene, writer, .. } = &mut *renderer;
+        let options = codecs.into_iter().collect();
+        writer.encoder.configure(None, Some(options));
+        writer.flow = Flow::Stream;
+        scene.regions.push(bounds);
+        scene.pixels.packed = Self::BACKGROUND.repeat(bounds.area());
+        scene.delta.prepare(bounds);
         let budget = Budget {
             bytes: 256,
             capacity: 1024,
@@ -39,16 +39,35 @@ impl Display {
             feedback: None,
             native: false,
         };
-        Self {
+        let mut display = Self {
             renderer,
             plan,
             damage: DamageQueue::default(),
+        };
+        display.record(Fidelity::Exact);
+        display
+    }
+
+    fn record(&mut self, fidelity: Fidelity) {
+        let scene = &mut self.renderer.scene;
+        let bounds = scene.bounds;
+        let data = &scene.pixels.packed;
+        let image = Image::new(data, bounds.width, bounds.height).unwrap();
+        scene.delta.remember(bounds, image.rows(bounds), fidelity);
+    }
+
+    fn restore(&mut self, area: Rect) {
+        let stride = usize::from(self.plan.viewport.width);
+        let pixels = self.renderer.scene.pixels.packed.as_chunks_mut::<4>().0;
+        for y in area.y..area.y + area.height {
+            let start = usize::from(y) * stride + usize::from(area.x);
+            pixels[start..start + usize::from(area.width)].fill(Self::BACKGROUND);
         }
     }
 
     fn paint(&mut self, area: Rect) {
         let stride = usize::from(self.plan.viewport.width);
-        let data = self.renderer.pixels.packed.as_chunks_mut::<4>().0;
+        let data = self.renderer.scene.pixels.packed.as_chunks_mut::<4>().0;
         for y in area.y..area.y + area.height {
             let start = usize::from(y) * stride + usize::from(area.x);
             let end = start + usize::from(area.width);
@@ -68,27 +87,25 @@ fn odd_video_crop_shares_one_commit_with_an_independent_patch() {
     let patch = Rect::new(0, 24, 4, 2);
     display.paint(movie);
     display.paint(patch);
-    let renderer = &mut display.renderer;
+    let Renderer { scene, writer, .. } = &mut *display.renderer;
     let capture = Capture::Update {
         active: Some(movie),
         since: Instant::now(),
     };
-    renderer.compose(&display.plan, capture).unwrap();
-    FrameUpdate::header(&mut renderer.output, 0);
+    scene
+        .compose(&mut writer.encoder, &display.plan, capture)
+        .unwrap();
+    FrameUpdate::header(&mut writer.output, 0);
     let mut impact = Impact::default();
-    let count = renderer.motion(&display.plan, &mut impact).unwrap();
+    let count = writer.motion(scene, &display.plan, &mut impact).unwrap();
     assert_eq!(count, Motion::Written(2));
     assert!(impact.video == Some(Prediction::Intra));
-    renderer.draft.describe(&mut impact);
+    scene.draft.describe(&mut impact);
     assert_eq!(impact.changed.as_slice(), [movie, patch]);
-    assert!(renderer.delta.deadline(movie).is_none());
-    let debt = renderer
-        .draft
-        .commit(&renderer.pixels, &mut renderer.delta)
-        .unwrap();
-    renderer.delta.refine(debt, SEND_INTERVAL);
-    assert!(renderer.delta.deadline(movie).is_some());
-    assert!(renderer.delta.deadline(patch).is_none());
+    assert!(scene.delta.deadline(movie).is_none());
+    scene.commit(&display.plan, &writer.encoder).unwrap();
+    assert!(scene.delta.deadline(movie).is_some());
+    assert!(scene.delta.deadline(patch).is_none());
 }
 
 #[test]
@@ -98,25 +115,27 @@ fn failed_trial_keeps_reference_and_all_original_regions() {
     let patch = Rect::new(229, 98, 11, 6);
     display.paint(movie);
     display.paint(patch);
-    let r = &mut display.renderer;
+    let Renderer { scene, writer, .. } = &mut *display.renderer;
     let capture = Capture::Update {
         active: Some(movie),
         since: Instant::now(),
     };
-    r.compose(&display.plan, capture).unwrap();
-    FrameUpdate::header(&mut r.output, 0);
+    scene
+        .compose(&mut writer.encoder, &display.plan, capture)
+        .unwrap();
+    FrameUpdate::header(&mut writer.output, 0);
     let mut impact = Impact::default();
     display.plan.budget = None;
-    let outcome = r.motion(&display.plan, &mut impact).unwrap();
+    let outcome = writer.motion(scene, &display.plan, &mut impact).unwrap();
     assert_eq!(outcome, Motion::Still);
-    assert_eq!(r.output.len(), 4);
-    assert!(r.delta.deadline(movie).is_none());
-    let image = Image::new(&r.pixels.packed, 241, 131).unwrap();
-    let scan = r.delta.scan(r.bounds, image);
-    r.changes.map.detect(&scan);
-    let actual: Vec<_> = r.changes.map.by_ref().map(|zone| zone.rect).collect();
+    assert_eq!(writer.output.len(), 4);
+    assert!(scene.delta.deadline(movie).is_none());
+    let image = Image::new(&scene.pixels.packed, 241, 131).unwrap();
+    let scan = Scan::new(&scene.delta, scene.bounds, image);
+    scene.changes.map.detect(&scan);
+    let actual: Vec<_> = scene.changes.map.by_ref().map(|zone| zone.rect).collect();
     assert_eq!(actual, [movie, patch]);
-    assert_eq!(r.draft.parts.len(), 2);
+    assert_eq!(scene.draft.parts.len(), 2);
 }
 
 #[test]
@@ -124,19 +143,27 @@ fn unfinished_repair_can_be_cancelled_and_retried() {
     let mut display = Display::new(251, 129);
     let bounds = display.plan.viewport;
     display.paint(bounds);
+    display.record(Fidelity::Video);
     let r = &mut display.renderer;
-    let image = Image::new(&r.pixels.packed, bounds.width, bounds.height).unwrap();
-    r.delta
-        .remember(bounds, image.rows(bounds), Fidelity::Video);
-    r.delta.refine(Areas::from_slice(&[bounds]), Duration::ZERO);
-    let deadline = r.delta.deadline(bounds);
-    r.render(&display.plan, Capture::Repair, &display.damage)
-        .unwrap();
-    assert!(r.page.is_some());
-    r.cancel_page(&display.damage);
-    assert!(r.page.is_none());
-    assert_eq!(r.delta.deadline(bounds), deadline);
-    assert!(r.draft.parts.is_empty());
+    let debt = Areas::from_slice(&[bounds]);
+    r.scene.delta.refine(debt, Duration::ZERO);
+    let deadline = r.scene.delta.deadline(bounds);
+    let plan = &display.plan;
+    let damage = &display.damage;
+    r.render(plan, Capture::Repair, damage).unwrap();
+    let resume = plan.resume(&r.scene, &r.writer, damage);
+    assert!(resume == Some(Capture::Repair));
+    let click = Rect::new(0, 0, 8, 8);
+    damage.add(click);
+    assert!(plan.resume(&r.scene, &r.writer, damage).is_none());
+    let update = r.capture(damage, plan);
+    assert!(matches!(update, Capture::Update { .. }));
+    assert_eq!(r.scene.regions, [click]);
+    assert!(r.writer.page.is_none());
+    assert_eq!(r.scene.delta.deadline(bounds), deadline);
+    assert!(r.scene.draft.parts.is_empty());
+    assert!(r.capture(damage, plan) == Capture::Repair);
+    assert!(!r.scene.regions.is_empty());
 }
 
 #[test]
@@ -165,16 +192,36 @@ fn exact_repair_does_not_require_page_negotiation() {
     let mut display = Display::new(135, 97);
     let bounds = display.plan.viewport;
     display.paint(bounds);
+    display.record(Fidelity::Approximate);
     let r = &mut display.renderer;
-    r.encoder.pages = false;
-    let image = Image::new(&r.pixels.packed, bounds.width, bounds.height).unwrap();
-    r.delta
-        .remember(bounds, image.rows(bounds), Fidelity::Approximate);
+    r.writer.encoder.pages = false;
     r.render(&display.plan, Capture::Repair, &display.damage)
         .unwrap();
-    assert!(r.page.is_none());
-    assert!(r.delta.deadline(bounds).is_none());
-    assert!(!r.output.is_empty());
+    assert!(r.writer.page.is_none());
+    assert!(r.scene.delta.deadline(bounds).is_none());
+    assert!(!r.writer.output.is_empty());
+}
+
+#[test]
+fn interrupted_update_keeps_its_age_and_restores_the_entire_region() {
+    let mut display = Display::new(251, 129);
+    let bounds = display.plan.viewport;
+    display.paint(bounds);
+    let r = &mut display.renderer;
+    let plan = &mut display.plan;
+    let damage = &display.damage;
+    let capture = Capture::Update {
+        active: None,
+        since: Instant::now(),
+    };
+    r.render(plan, capture, damage).unwrap();
+    assert!(plan.resume(&r.scene, &r.writer, damage) == Some(capture));
+    plan.viewport = Rect::new(0, 0, 100, bounds.height);
+    assert!(plan.resume(&r.scene, &r.writer, damage).is_none());
+    assert!(r.capture(damage, plan) == capture);
+    assert_eq!(r.scene.regions, [plan.viewport]);
+    let remainder = Rect::new(100, 0, 151, bounds.height);
+    assert_eq!(damage.pending(bounds), Some(remainder));
 }
 
 #[test]
@@ -188,14 +235,14 @@ fn resize_forgets_pending_reference_and_unfinished_pages() {
         since: Instant::now(),
     };
     r.render(&display.plan, capture, &display.damage).unwrap();
-    assert!(r.page.is_some());
+    assert!(r.writer.page.is_some());
     let resized = Rect::new(0, 0, 173, 91);
-    r.output.clear();
+    r.writer.output.clear();
     r.resize(resized);
-    assert!(r.page.is_none());
-    assert!(r.draft.parts.is_empty());
-    assert!(r.delta.deadline(bounds).is_none());
-    assert_eq!(r.bounds, resized);
+    assert!(r.writer.page.is_none());
+    assert!(r.scene.draft.parts.is_empty());
+    assert!(r.scene.delta.deadline(bounds).is_none());
+    assert_eq!(r.scene.bounds, resized);
 }
 
 #[test]
@@ -204,41 +251,37 @@ fn overlays_follow_video_and_are_excluded_from_repair() {
     let bounds = display.plan.viewport;
     display.paint(bounds);
     let label = Rect::new(65, 27, 17, 13);
+    display.restore(label);
     let r = &mut display.renderer;
-    let stride = usize::from(bounds.width);
-    for y in label.y..label.y + label.height {
-        let start = usize::from(y) * stride + usize::from(label.x);
-        let end = start + usize::from(label.width);
-        let pixels = r.pixels.packed.as_chunks_mut::<4>().0;
-        pixels[start..end].fill([14, 15, 17, 255]);
-    }
     let capture = Capture::Update {
         active: Some(bounds),
         since: Instant::now(),
     };
     r.render(&display.plan, capture, &display.damage).unwrap();
-    let count = u16::from_be_bytes(r.output[2..4].try_into().unwrap());
+    let count = u16::from_be_bytes(r.writer.output[2..4].try_into().unwrap());
     assert_eq!(count, 2);
-    let kind = i32::from_be_bytes(r.output[12..16].try_into().unwrap());
+    let kind = i32::from_be_bytes(r.writer.output[12..16].try_into().unwrap());
     assert_eq!(kind, ENCODING_H264);
-    assert!(r.delta.deadline(bounds).is_some());
-    assert!(r.delta.deadline(label).is_none());
+    assert!(r.scene.delta.deadline(bounds).is_some());
+    assert!(r.scene.delta.deadline(label).is_none());
 }
 
 #[test]
 fn independent_feedback_can_only_pass_disjoint_repair_fragments() {
     use crate::server::areas::{PageScope, Publication};
     let area = Rect::new(16, 0, 100, 200);
+    let scope = PageScope {
+        region: area,
+        capture: Capture::Repair,
+    };
+    let publication = Publication::Page {
+        generation: 4,
+        part: 1,
+        last: false,
+        scope,
+    };
     let prior = Impact {
-        publication: Publication::Page {
-            generation: 4,
-            part: 1,
-            last: false,
-            scope: PageScope {
-                region: area,
-                capture: Capture::Repair,
-            },
-        },
+        publication,
         ..Impact::default()
     };
     let mut update = Impact::default();
@@ -347,10 +390,10 @@ fn discarded_video_frames_force_a_new_keyframe() {
         since: Instant::now(),
     };
     r.render(&display.plan, capture, &display.damage).unwrap();
-    let video = r.encoder.video.as_ref().unwrap();
+    let video = r.writer.encoder.video.as_ref().unwrap();
     let inset = Rect::new(12, 14, 172, 94);
     assert_eq!(video.stable(inset), Some(movie));
-    let image = Image::new(&r.pixels.packed, bounds.width, bounds.height).unwrap();
+    let image = Image::new(&r.scene.pixels.packed, bounds.width, bounds.height).unwrap();
     let region = video.regions(movie, bounds, movie.area()).next().unwrap();
     let budget = crate::encoding::VideoBudget {
         target: 4096,
@@ -363,7 +406,7 @@ fn discarded_video_frames_force_a_new_keyframe() {
         budget,
     };
     let frames = [frame];
-    let video = r.encoder.video.as_mut().unwrap();
+    let video = r.writer.encoder.video.as_mut().unwrap();
     let skip = video.encode(&frames, 0, 1, |_, _| panic!()).unwrap();
     assert!(matches!(skip, crate::encoding::Picture::Oversize));
     assert!(video.stable(movie).is_none());
@@ -378,49 +421,52 @@ fn discarded_video_frames_force_a_new_keyframe() {
 
 #[test]
 fn missing_video_recovers_once_and_preserves_the_exact_overlay() {
-    let mut scene = Display::new(257, 123);
-    let bounds = scene.plan.viewport;
-    scene.paint(bounds);
+    let mut display = Display::new(257, 123);
+    let bounds = display.plan.viewport;
+    display.paint(bounds);
     let label = Rect::new(65, 27, 17, 13);
-    let r = &mut scene.renderer;
-    let stride = usize::from(bounds.width);
-    let pixels = r.pixels.packed.as_chunks_mut::<4>().0;
-    for y in label.y..label.y + label.height {
-        let start = usize::from(y) * stride + usize::from(label.x);
-        pixels[start..start + usize::from(label.width)].fill([14, 15, 17, 255]);
-    }
+    display.restore(label);
+    let r = &mut display.renderer;
     let active = Capture::Update {
         active: Some(bounds),
         since: Instant::now(),
     };
-    r.render(&scene.plan, active, &scene.damage).unwrap();
+    r.render(&display.plan, active, &display.damage).unwrap();
     for _ in 0..2 {
-        r.recover(Areas::from_slice(&[bounds]), &scene.damage);
+        r.recover(Areas::from_slice(&[bounds]), &display.damage);
     }
-    assert!(r.delta.deadline(bounds).is_none());
-    let retry = r.capture(&scene.damage, &scene.plan);
-    r.compose(&scene.plan, retry).unwrap();
-    let cost = r.draft.video_cost().unwrap();
+    assert!(r.scene.delta.deadline(bounds).is_none());
+    let retry = r.capture(&display.damage, &display.plan);
+    r.scene
+        .compose(&mut r.writer.encoder, &display.plan, retry)
+        .unwrap();
+    let cost = r.scene.draft.video_cost().unwrap();
     assert!(cost.kind == FrameKind::Recovery);
-    assert!(r.draft.copies.is_empty());
-    assert_eq!(r.draft.parts.len(), 1);
-    assert_eq!(r.draft.parts[0].tile, label);
-    r.output.clear();
-    FrameUpdate::header(&mut r.output, 0);
+    assert!(r.scene.draft.copies.is_empty());
+    assert_eq!(r.scene.draft.parts.len(), 1);
+    assert_eq!(r.scene.draft.parts[0].tile, label);
+    r.writer.output.clear();
+    FrameUpdate::header(&mut r.writer.output, 0);
     let mut impact = Impact::default();
-    let result = r.motion(&scene.plan, &mut impact).unwrap();
+    let result = r
+        .writer
+        .motion(&mut r.scene, &display.plan, &mut impact)
+        .unwrap();
     assert_eq!(result, Motion::Written(2));
     assert!(impact.video == Some(Prediction::Intra));
-    let debt = r.draft.commit(&r.pixels, &mut r.delta).unwrap();
-    r.delta.refine(debt, Duration::ZERO);
-    assert!(r.delta.deadline(bounds).is_some());
-    assert!(r.delta.deadline(label).is_none());
-    r.compose(&scene.plan, retry).unwrap();
-    assert!(r.draft.videos.is_empty());
-    assert!(r.draft.parts.is_empty());
-    r.recover(Areas::from_slice(&[bounds]), &scene.damage);
-    r.pixels.packed.fill(0);
-    r.compose(&scene.plan, retry).unwrap();
-    assert!(r.draft.video_cost().is_none());
-    assert!(!r.draft.parts.is_empty());
+    r.scene.commit(&display.plan, &r.writer.encoder).unwrap();
+    assert!(r.scene.delta.deadline(bounds).is_some());
+    assert!(r.scene.delta.deadline(label).is_none());
+    r.scene
+        .compose(&mut r.writer.encoder, &display.plan, retry)
+        .unwrap();
+    assert!(r.scene.draft.videos.is_empty());
+    assert!(r.scene.draft.parts.is_empty());
+    r.recover(Areas::from_slice(&[bounds]), &display.damage);
+    r.scene.pixels.packed.fill(0);
+    r.scene
+        .compose(&mut r.writer.encoder, &display.plan, retry)
+        .unwrap();
+    assert!(r.scene.draft.video_cost().is_none());
+    assert!(!r.scene.draft.parts.is_empty());
 }

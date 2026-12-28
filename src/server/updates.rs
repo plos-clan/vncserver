@@ -10,11 +10,11 @@ use tokio::sync::mpsc;
 use super::datagram::OFFER_BYTES;
 use super::delivery::Flow;
 use super::protocol::ServerReply;
-use super::render::{Renderer, Rendering};
+use super::render::{FrameWriter, Renderer, Scheduler};
 
 pub(super) struct Updates<'a> {
     writer: WriteHalf<'a>,
-    rendering: Arc<Rendering>,
+    scheduler: Arc<Scheduler>,
     replies: mpsc::Receiver<ServerReply>,
     clipboard: Receiver<Bytes>,
 }
@@ -22,13 +22,13 @@ pub(super) struct Updates<'a> {
 impl<'a> Updates<'a> {
     pub fn new(
         writer: WriteHalf<'a>,
-        rendering: Arc<Rendering>,
+        scheduler: Arc<Scheduler>,
         clipboard: Receiver<Bytes>,
     ) -> (Self, mpsc::Sender<ServerReply>) {
         let (sender, replies) = mpsc::channel(1);
         let updates = Self {
             writer,
-            rendering,
+            scheduler,
             replies,
             clipboard,
         };
@@ -36,16 +36,16 @@ impl<'a> Updates<'a> {
     }
 
     pub async fn run(mut self, renderer: Box<Renderer>) -> io::Result<()> {
-        let rendering = self.rendering.clone();
+        let scheduler = self.scheduler.clone();
         tokio::select! {
             result = self.serve(renderer) => result,
-            stopped = rendering.pace() => stopped,
+            stopped = scheduler.pace() => stopped,
         }
     }
 
     async fn serve(&mut self, mut renderer: Box<Renderer>) -> io::Result<()> {
         loop {
-            let changed = self.rendering.changed(&mut renderer);
+            let changed = self.scheduler.changed(&mut renderer);
             tokio::select! {
                 Some(reply) = self.replies.recv() => self.write_reply(reply).await?,
                 packet = self.clipboard.recv() => self.clipboard(packet).await?,
@@ -63,18 +63,19 @@ impl<'a> Updates<'a> {
     }
 
     async fn update(&mut self, renderer: Box<Renderer>) -> io::Result<Box<Renderer>> {
-        let mut renderer = self.rendering.clone().run(renderer).await?;
-        if let Some(frame) = renderer.transmission.take() {
-            let mut media = self.rendering.media.lock().unwrap();
-            media.enqueue(frame, &mut renderer.output);
-            self.rendering.packets.notify_one();
+        let mut renderer = self.scheduler.clone().run(renderer).await?;
+        let frame = &mut renderer.writer;
+        if let Some(data) = renderer.transmission.take() {
+            let mut media = self.scheduler.media.lock().unwrap();
+            media.enqueue(data, &mut frame.output);
+            self.scheduler.packets.notify_one();
             return Ok(renderer);
         }
-        if renderer.output.is_empty() {
+        if frame.output.is_empty() {
             return Ok(renderer);
         }
-        self.prepare_write(&mut renderer).await?;
-        self.writer.write_all(&renderer.output).await?;
+        self.prepare_write(frame).await?;
+        self.writer.write_all(&frame.output).await?;
         Ok(renderer)
     }
 
@@ -83,21 +84,21 @@ impl<'a> Updates<'a> {
             return self.replies.try_recv().ok();
         }
         let size = bytes + ServerReply::PROBE_BYTES;
-        let delivery = &self.rendering.delivery;
+        let delivery = &self.scheduler.delivery;
         loop {
             if size <= delivery.lock().unwrap().credit(flow) {
                 return None;
             }
             tokio::select! {
-                () = self.rendering.credit.notified() => {}
+                () = self.scheduler.credit.notified() => {}
                 Some(reply) = self.replies.recv() => return Some(reply),
             }
         }
     }
 
-    async fn prepare_write(&mut self, renderer: &mut Renderer) -> io::Result<()> {
-        let flow = renderer.flow;
-        let bytes = renderer.output.len();
+    async fn prepare_write(&mut self, frame: &mut FrameWriter) -> io::Result<()> {
+        let flow = frame.flow;
+        let bytes = frame.output.len();
         let mut ends = 0;
         while let Some(reply) = self.next_reply(flow, bytes).await {
             if matches!(reply, ServerReply::End) {
@@ -107,11 +108,11 @@ impl<'a> Updates<'a> {
             }
         }
         if flow != Flow::Direct {
-            let mut delivery = self.rendering.delivery.lock().unwrap();
+            let mut delivery = self.scheduler.delivery.lock().unwrap();
             let end = delivery.checkpoint(flow, bytes, Instant::now());
-            renderer.output.extend_from_slice(&ServerReply::probe(end));
+            frame.output.extend_from_slice(&ServerReply::probe(end));
         }
-        renderer.output.put_bytes(150, ends);
+        frame.output.put_bytes(150, ends);
         Ok(())
     }
 
@@ -131,7 +132,7 @@ impl<'a> Updates<'a> {
             body.put_slice(&offer);
         }
         if probe {
-            let mut delivery = self.rendering.delivery.lock().unwrap();
+            let mut delivery = self.scheduler.delivery.lock().unwrap();
             let end = delivery.checkpoint(Flow::Direct, 0, Instant::now());
             body.put_slice(&ServerReply::probe(end));
         }

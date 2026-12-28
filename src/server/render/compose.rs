@@ -1,24 +1,102 @@
 use std::io::Result;
 use std::time::{Duration, Instant};
 
-use bytes::BufMut;
-use smallvec::SmallVec;
-
 use super::draft::{Draft, Part, Region};
-use super::{Capture, FrameUpdate, Impact, Plan, Renderer};
-use crate::encoding::{ENCODING_COPY_RECT, ENCODING_H264, Picture, Surface};
-use crate::encoding::{FrameKind, Video, VideoBudget, VideoFrame};
+use super::{Capture, FrameUpdate, Plan};
+use crate::encoding::{Encoder, FrameKind, Surface, Video};
 use crate::rect::Rect;
-use crate::server::areas::{Areas, Merge, Prediction};
-use crate::server::datagram::Path;
+use crate::server::areas::{Areas, Merge};
+use crate::server::delta::{Changes, Delta, Scan, Zone};
+use crate::server::framebuffer::Snapshot;
 
-use crate::server::delta::{Changes, Scan, Zone};
+#[derive(Default)]
+pub(super) struct Scene {
+    pub bounds: Rect,
+    pub pixels: Snapshot,
+    pub regions: Vec<Rect>,
+    pub delta: Delta,
+    pub draft: Draft,
+    pub changes: Changes,
+}
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Motion {
-    Written(u16),
-    Still,
-    Deferred,
+impl Scene {
+    pub(super) fn compose(
+        &mut self,
+        encoder: &mut Encoder,
+        plan: &Plan,
+        capture: Capture,
+    ) -> Result<()> {
+        let updating = matches!(capture, Capture::Update { .. });
+        let copies = updating && encoder.copy_rect && encoder.independent();
+        let search = Duration::from_millis(20);
+        let deadline = copies.then(|| Instant::now() + search);
+        let limit = encoder.tile_limit();
+        let active = match capture {
+            Capture::Update { active, .. } => active,
+            _ => None,
+        };
+        let mut offset = 0;
+        for &rect in &self.regions {
+            let source = Region { rect, offset };
+            offset += rect.area() * 4;
+            let image = source.image(&self.pixels)?;
+            if capture == Capture::Repair {
+                let tile = Rect::new(0, 0, rect.width, rect.height);
+                let part = Part {
+                    source,
+                    tile,
+                    kind: Surface::Photo,
+                };
+                self.draft.extend([part]);
+                continue;
+            }
+            if plan.refresh.and_then(|r| r.intersect(rect)) == Some(rect) {
+                let zones = encoder.layout(image, plan.native);
+                let parts = zones
+                    .iter()
+                    .map(|&(tile, kind)| Part { source, tile, kind });
+                self.draft.extend(parts);
+                continue;
+            }
+            let scan = Scan::new(&self.delta, rect, image);
+            let video = encoder.video.as_ref().filter(|_| plan.refresh.is_none());
+            let layer = Layer {
+                source,
+                scan,
+                active,
+                video: video.map(|codec| (codec, limit)),
+                deadline,
+            };
+            let candidate = copies && rect.area() >= self.bounds.area() / 4;
+            if candidate && layer.shifted(plan, &mut self.changes, &mut self.draft) {
+                continue;
+            }
+            self.changes.map.detect(&layer.scan);
+            while let Some(zone) = self.changes.map.next() {
+                layer.select(zone, &mut self.changes, &mut self.draft);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn commit(&mut self, plan: &Plan, encoder: &Encoder) -> Result<()> {
+        let debt = self.draft.commit(&self.pixels, &mut self.delta)?;
+        if debt.is_empty() {
+            return Ok(());
+        }
+        let area = debt.iter().map(|r| r.area()).sum();
+        let (bytes, encode) = self.delta.refinement.predict(area);
+        let cost = plan.completion(bytes, encode);
+        let cadence = encoder
+            .video
+            .as_ref()
+            .map_or(Duration::ZERO, |video| video.quiet_period(&debt));
+        let minimum = Duration::from_millis(80);
+        let maximum = Duration::from_millis(400);
+        let delay = cost.max(cadence * 2).clamp(minimum, maximum);
+        self.delta.refine(debt, delay);
+        Ok(())
+    }
 }
 
 struct Layer<'a> {
@@ -63,7 +141,7 @@ impl Layer<'_> {
         if !zone.continuous || zone.changed + zone.missing <= crop.area() / 2 {
             return None;
         }
-        let inner = self.scan.image.motion_bounds(crop)?;
+        let inner = Surface::motion_bounds(self.scan.image, crop)?;
         let mut protected = changes.map.protect(inner)?;
         protected.extend(crop.without(inner));
         Some(protected)
@@ -141,207 +219,5 @@ impl Layer<'_> {
         self.active
             .and_then(|r| r.intersect(bounds))
             .is_some_and(|area| area.area() >= bounds.area() / 2)
-    }
-}
-
-impl Renderer {
-    pub(super) fn compose(&mut self, plan: &Plan, capture: Capture) -> Result<()> {
-        let updating = matches!(capture, Capture::Update { .. });
-        let copies = updating && self.encoder.copy_rect && self.encoder.independent();
-        let search = Duration::from_millis(20);
-        let deadline = copies.then(|| Instant::now() + search);
-        let limit = self.encoder.tile_limit();
-        let active = match capture {
-            Capture::Update { active, .. } => active,
-            _ => None,
-        };
-        let mut offset = 0;
-        for &rect in &self.regions {
-            let source = Region { rect, offset };
-            offset += rect.area() * 4;
-            let image = source.image(&self.pixels)?;
-            if capture == Capture::Repair {
-                let tile = Rect::new(0, 0, rect.width, rect.height);
-                let part = Part {
-                    source,
-                    tile,
-                    kind: Surface::Photo,
-                };
-                self.draft.extend([part]);
-                continue;
-            }
-            if plan.refresh.and_then(|r| r.intersect(rect)) == Some(rect) {
-                let zones = self.encoder.layout(image, plan.native);
-                let parts = zones
-                    .iter()
-                    .map(|&(tile, kind)| Part { source, tile, kind });
-                self.draft.extend(parts);
-                continue;
-            }
-            let scan = self.delta.scan(rect, image);
-            let video = self
-                .encoder
-                .video
-                .as_ref()
-                .filter(|_| plan.refresh.is_none());
-            let layer = Layer {
-                source,
-                scan,
-                active,
-                video: video.map(|codec| (codec, limit)),
-                deadline,
-            };
-            let candidate = copies && rect.area() >= self.bounds.area() / 4;
-            if candidate && layer.shifted(plan, &mut self.changes, &mut self.draft) {
-                continue;
-            }
-            self.changes.map.detect(&layer.scan);
-            while let Some(zone) = self.changes.map.next() {
-                layer.select(zone, &mut self.changes, &mut self.draft);
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn motion(&mut self, plan: &Plan, impact: &mut Impact) -> Result<Motion> {
-        if self.draft.copies.is_empty() && self.draft.videos.is_empty() {
-            return Ok(Motion::Still);
-        }
-        let attempt = self.encode_motion(plan, impact)?;
-        if matches!(attempt, Motion::Written(_)) {
-            return Ok(attempt);
-        }
-        self.output.truncate(4);
-        if impact.video.is_some() {
-            for (_, region) in &self.draft.videos {
-                self.encoder.invalidate(region.rect);
-            }
-        }
-        *impact = Impact::default();
-        if attempt == Motion::Deferred {
-            self.draft.clear();
-        } else {
-            self.draft.flatten();
-        }
-        Ok(attempt)
-    }
-
-    fn encode_motion(&mut self, plan: &Plan, impact: &mut Impact) -> Result<Motion> {
-        let count = self.draft.copies.len() + self.draft.videos.len();
-        let Ok(count) = u16::try_from(count) else {
-            return Ok(Motion::Still);
-        };
-        let demand = self.draft.video_cost();
-        let limit = match demand {
-            Some(cost) => plan.video_limit(cost, self.encoder.tile_limit()),
-            None => self.copy_limit(plan),
-        };
-        let header = FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
-        if 4 + self.draft.copies.len() * header > limit {
-            return Ok(Motion::Still);
-        }
-        for (_, copy) in &self.draft.copies {
-            FrameUpdate::rectangle(&mut self.output, copy.target, ENCODING_COPY_RECT);
-            self.output.put_u16(copy.source.x);
-            self.output.put_u16(copy.source.y);
-        }
-        if let Some(cost) = demand {
-            let header = FrameUpdate::RECTANGLE_HEADER_BYTES + 8;
-            let reserved = self.output.len() + self.draft.videos.len() * header;
-            if let Path::Media(channel) = plan.path
-                && !channel.admits(cost, reserved)
-            {
-                return Ok(Motion::Deferred);
-            }
-            let available = limit.saturating_sub(reserved);
-            match self.video(plan, available)? {
-                VideoResult::Ready(prediction) => impact.video = Some(prediction),
-                VideoResult::PreferStill => return Ok(Motion::Still),
-                VideoResult::Insufficient => return Ok(plan.constrained_motion()),
-                VideoResult::Failed(error) => {
-                    eprintln!("OpenH264 region failed: {error}");
-                    return Ok(Motion::Still);
-                }
-            }
-        }
-        if self.draft.parts.is_empty() {
-            return Ok(Motion::Written(count));
-        }
-        self.draft.parts.reverse();
-        let batch = self.batch_plan(plan, limit);
-        impact.linked = true;
-        let total = self.write_parts(batch, count)?;
-        if self.draft.parts.is_empty() {
-            return Ok(Motion::Written(total));
-        }
-        Ok(Motion::Still)
-    }
-
-    fn video(&mut self, plan: &Plan, available: usize) -> Result<VideoResult> {
-        let target = plan
-            .budget
-            .map_or(available, |link| link.bytes.min(available));
-        let page = self.desktop_limit(plan);
-        let Some(video) = &mut self.encoder.video else {
-            return Ok(VideoResult::PreferStill);
-        };
-        let videos = &self.draft.videos;
-        let total: usize = videos.iter().map(|(_, r)| r.rect.area()).sum();
-        if available == 0 {
-            return Ok(VideoResult::Insufficient);
-        }
-        if self.delta.cost.fits(total, total / 8, target) {
-            return Ok(VideoResult::PreferStill);
-        }
-        let mut frames = SmallVec::<[_; 2]>::new();
-        let permits = VideoBudget::parallelism(total, *super::WORKERS);
-        let workers = if videos.len() > 1 {
-            (permits / 2).max(1)
-        } else {
-            permits
-        };
-        for (source, region) in videos {
-            let area = region.rect.area();
-            let share = available.saturating_mul(area) / total;
-            let budget = VideoBudget {
-                target: (target.saturating_mul(area) / total).max(1),
-                intra: page.min(share).saturating_mul(share).isqrt(),
-                threads: VideoBudget::parallelism(area, workers.into()),
-            };
-            let frame = VideoFrame {
-                image: source.image(&self.pixels)?,
-                region: *region,
-                budget,
-            };
-            frames.push(frame);
-        }
-        let output = &mut self.output;
-        let result = video.encode(&frames, available, permits, |rect, stream| {
-            FrameUpdate::rectangle(output, rect, ENCODING_H264);
-            stream.write(output)
-        });
-        Ok(match result {
-            Ok(Picture::Keyframe) => VideoResult::Ready(Prediction::Intra),
-            Ok(Picture::Predicted) => VideoResult::Ready(Prediction::Inter),
-            Ok(Picture::Oversize) => VideoResult::Insufficient,
-            Err(error) => VideoResult::Failed(error),
-        })
-    }
-}
-
-enum VideoResult {
-    Ready(Prediction),
-    PreferStill,
-    Insufficient,
-    Failed(std::io::Error),
-}
-
-impl Plan {
-    fn constrained_motion(&self) -> Motion {
-        if matches!(self.path, Path::Media(channel) if !channel.ordered) {
-            Motion::Deferred
-        } else {
-            Motion::Still
-        }
     }
 }

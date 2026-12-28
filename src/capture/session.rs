@@ -1,3 +1,4 @@
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
@@ -5,16 +6,23 @@ use rustix::io::Errno;
 use tokio::sync::{mpsc, oneshot};
 use vncserver::server::Framebuffer;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{delegate_dispatch, delegate_noop};
 
-use super::backend::{Backend, Session};
+use super::backend::{self, Backend, ExtSession, Session, WlrSession};
 use super::buffer::ShmBuffer;
 use super::channel::{EventReceiver, EventSender};
-use super::clipboard::Clipboard;
-use super::pointer::{Pointer, PointerInput, PointerManager};
+use super::clipboard::{
+    Clipboard, ExtDataControlDeviceV1, ExtDataControlManagerV1, ExtDataControlOfferV1,
+    ExtDataControlSourceV1,
+};
+use super::pointer::{Pointer, PointerInput, PointerManager, ZwlrVirtualPointerV1};
 
 pub struct CaptureHandle {
     pub framebuffer: Framebuffer,
@@ -34,9 +42,9 @@ struct Retry {
     delay: Duration,
 }
 
-pub(super) struct Output {
+struct Output {
     name: u32,
-    pub proxy: WlOutput,
+    proxy: WlOutput,
     retry: Option<Retry>,
 }
 
@@ -54,10 +62,17 @@ pub(super) struct ActiveOutput {
     pub session: Session,
     pub buffer: Option<ShmBuffer>,
     pointer: Option<Pointer>,
-    pub output: Output,
+    output: Output,
 }
 
 impl ActiveOutput {
+    fn request(&mut self, shm: &WlShm, queue: &QueueHandle<Capture>) {
+        match &mut self.session {
+            Session::Ext(ext) => ext.request(&mut self.buffer, shm, queue),
+            Session::Wlr(wlr) => wlr.request(&self.output.proxy, queue),
+        }
+    }
+
     fn pointer_input(
         &mut self,
         input: PointerInput,
@@ -99,35 +114,9 @@ pub struct Capture {
     pub(super) active: Option<ActiveOutput>,
     inputs: Receivers,
     pointers: Option<PointerManager>,
-    pub(crate) clipboard: Option<Clipboard>,
+    pub(super) clipboard: Option<Clipboard>,
     framebuffer: Framebuffer,
     ready: Option<oneshot::Sender<()>>,
-}
-
-delegate_noop!(Capture: ignore WlOutput);
-delegate_noop!(Capture: ignore WlShm);
-
-impl Dispatch<WlRegistry, GlobalListContents> for Capture {
-    fn event(
-        capture: &mut Self,
-        registry: &WlRegistry,
-        event: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        queue: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } if interface == WlOutput::interface().name => {
-                capture.add_output(registry, name, version, queue);
-            }
-            wl_registry::Event::GlobalRemove { name } => capture.remove_output(name),
-            _ => {}
-        }
-    }
 }
 
 impl Capture {
@@ -354,3 +343,47 @@ impl Capture {
         }
     }
 }
+
+impl Dispatch<WlRegistry, GlobalListContents> for Capture {
+    fn event(
+        capture: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        queue: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == WlOutput::interface().name => {
+                capture.add_output(registry, name, version, queue);
+            }
+            wl_registry::Event::GlobalRemove { name } => capture.remove_output(name),
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Capture: ignore WlOutput);
+delegate_noop!(Capture: ignore WlShm);
+delegate_noop!(Capture: ignore WlShmPool);
+delegate_noop!(Capture: ignore WlBuffer);
+delegate_noop!(Capture: ignore PointerManager);
+delegate_noop!(Capture: ignore ZwlrVirtualPointerV1);
+
+delegate_noop!(Capture: ignore backend::ExtImageCopyCaptureManagerV1);
+delegate_noop!(Capture: ignore backend::ExtOutputImageCaptureSourceManagerV1);
+delegate_noop!(Capture: ignore backend::ExtImageCaptureSourceV1);
+delegate_noop!(Capture: ignore backend::ZwlrScreencopyManagerV1);
+delegate_dispatch!(Capture: [backend::ExtImageCopyCaptureSessionV1: ()] => ExtSession);
+delegate_dispatch!(Capture: [backend::ExtImageCopyCaptureFrameV1: ()] => ExtSession);
+delegate_dispatch!(Capture: [backend::ZwlrScreencopyFrameV1: ()] => WlrSession);
+
+delegate_noop!(Capture: ignore WlSeat);
+delegate_noop!(Capture: ignore ExtDataControlManagerV1);
+delegate_dispatch!(Capture: [ExtDataControlDeviceV1: ()] => Clipboard);
+delegate_dispatch!(Capture: [ExtDataControlOfferV1: OnceLock<()>] => Clipboard);
+delegate_dispatch!(Capture: [ExtDataControlSourceV1: Arc<String>] => Clipboard);

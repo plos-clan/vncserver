@@ -1,16 +1,14 @@
 use std::time::Instant;
 
+use wayland_client::QueueHandle;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
-use wayland_client::{QueueHandle, delegate_noop};
-use wayland_protocols_wlr::virtual_pointer::v1::client::{
-    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+pub(super) use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1 as PointerManager,
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
 use crate::capture::Capture;
-
-pub(super) type PointerManager = ZwlrVirtualPointerManagerV1;
 
 #[derive(Clone, Copy)]
 pub struct PointerEvent {
@@ -139,6 +137,3 @@ impl Drop for Pointer {
         self.pointer.destroy();
     }
 }
-
-delegate_noop!(Capture: ignore PointerManager);
-delegate_noop!(Capture: ignore ZwlrVirtualPointerV1);

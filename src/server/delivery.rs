@@ -21,8 +21,9 @@ struct Flight {
     flow: Flow,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Flow {
+    #[default]
     Direct,
     Stream,
     Feedback,

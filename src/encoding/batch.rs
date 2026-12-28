@@ -121,16 +121,11 @@ pub(crate) struct Batch<'a> {
     plan: BatchPlan,
 }
 
-impl Encoder {
-    pub fn batch(&mut self, plan: BatchPlan) -> Batch<'_> {
-        Batch {
-            encoder: self,
-            plan,
-        }
+impl<'a> Batch<'a> {
+    pub fn new(encoder: &'a mut Encoder, plan: BatchPlan) -> Self {
+        Self { encoder, plan }
     }
-}
 
-impl Batch<'_> {
     pub fn finish(self, publish: bool) {
         self.encoder.tight.reset |= !publish;
     }
@@ -194,7 +189,7 @@ impl Batch<'_> {
         let format = self.encoder.format;
         let region = Region { image, rect };
         if self.encoder.options.primary == Still::Raw {
-            return Ok(region.raw(format, room, output));
+            return Ok(format.raw(region, room, output));
         }
         let result = self.compress(region, surface, output)?;
         if !matches!(result, Encoded::Written(_)) {
@@ -210,7 +205,7 @@ impl Batch<'_> {
         }
         self.encoder.tight.reset = true;
         output.truncate(start);
-        Ok(region.raw(format, room, output))
+        Ok(format.raw(region, room, output))
     }
 
     fn compress(

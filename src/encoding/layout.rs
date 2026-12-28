@@ -24,44 +24,42 @@ impl Surface {
             Self::Photo
         }
     }
-}
 
-impl Image<'_> {
-    pub fn motion_bounds(self, area: Rect) -> Option<Rect> {
+    pub fn motion_bounds(image: Image<'_>, area: Rect) -> Option<Rect> {
         const SPAN: usize = Boundary::STRIDE;
         let step = (area.area() / 1024).isqrt().max(1);
-        let texture = Texture::sample::<1>(self, area, step);
+        let texture = Texture::sample::<1>(image, area, step);
         match texture.surface() {
-            Surface::Photo => return self.photo_bounds::<1>(area),
+            Surface::Photo => return Self::photo_bounds::<1>(image, area),
             Surface::Text if texture.flat * 3 < texture.samples * 2 => {}
             _ => return None,
         }
-        let broad = Texture::sample::<SPAN>(self, area, step);
+        let broad = Texture::sample::<SPAN>(image, area, step);
         if broad.surface() != Surface::Photo {
             return None;
         }
-        self.photo_bounds::<SPAN>(area)
+        Self::photo_bounds::<SPAN>(image, area)
     }
 
-    fn photo_bounds<const GAP: usize>(self, area: Rect) -> Option<Rect> {
-        let pitch = self.pitch;
+    fn photo_bounds<const GAP: usize>(image: Image<'_>, area: Rect) -> Option<Rect> {
+        let pitch = image.pitch;
         let left = usize::from(area.x);
         let top = usize::from(area.y);
         let columns = left..area.right() as usize;
         let rows = top..area.bottom() as usize;
         let vertical = columns.map(|x| top * pitch + x);
         let height = rows.len();
-        let x = left + self.margin::<GAP>(vertical.clone(), height, pitch)?;
+        let x = left + Self::margin::<GAP>(image, vertical.clone(), height, pitch)?;
         let right = area.right() as usize;
-        let right = right - self.margin::<GAP>(vertical.rev(), height, pitch)?;
+        let right = right - Self::margin::<GAP>(image, vertical.rev(), height, pitch)?;
         if x >= right {
             return None;
         }
         let width = right - x;
         let horizontal = rows.map(|y| y * pitch + x);
-        let y = top + self.margin::<GAP>(horizontal.clone(), width, 1)?;
+        let y = top + Self::margin::<GAP>(image, horizontal.clone(), width, 1)?;
         let bottom = area.bottom() as usize;
-        let bottom = bottom - self.margin::<GAP>(horizontal.rev(), width, 1)?;
+        let bottom = bottom - Self::margin::<GAP>(image, horizontal.rev(), width, 1)?;
         if y >= bottom {
             return None;
         }
@@ -70,7 +68,7 @@ impl Image<'_> {
     }
 
     fn margin<const GAP: usize>(
-        self,
+        image: Image<'_>,
         lines: impl Iterator<Item = usize>,
         len: usize,
         step: usize,
@@ -84,7 +82,7 @@ impl Image<'_> {
             let mut run = 0;
             for i in GAP..len {
                 let at = start + i * step;
-                if self.pixels[at] != self.pixels[at - GAP * step] {
+                if image.pixels[at] != image.pixels[at - GAP * step] {
                     run = 0;
                     continue;
                 }
@@ -97,14 +95,14 @@ impl Image<'_> {
             }
             if equal * 2 >= samples || (equal * 4 >= samples && longest * 8 >= samples) {
                 if depth == 0 && longest > 0 {
-                    background = Some(self.pixels[peak]);
+                    background = Some(image.pixels[peak]);
                 }
                 continue;
             }
             let Some(color) = background else {
                 return Some(depth);
             };
-            let matches = (0..len).filter(|i| self.pixels[start + i * step] == color);
+            let matches = (0..len).filter(|i| image.pixels[start + i * step] == color);
             if matches.count() * 3 < len {
                 return Some(depth);
             }
@@ -118,12 +116,6 @@ pub(super) enum Analysis {
     Whole,
     Spatial,
     Multiscale,
-}
-
-#[derive(Default)]
-pub(super) struct Layout {
-    zones: Vec<(Rect, Surface)>,
-    profile: Vec<i32>,
 }
 
 #[derive(Default)]
@@ -212,6 +204,12 @@ impl Boundary {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Layout {
+    zones: Vec<(Rect, Surface)>,
+    profile: Vec<i32>,
+}
+
 impl Layout {
     const WIDTH: u16 = 64;
     const HEIGHT: u16 = 48;
@@ -248,7 +246,7 @@ impl Layout {
         for index in 0..self.zones.len() {
             let (outer, kind) = self.zones[index];
             if matches!(kind, Surface::Photo | Surface::Illustration) {
-                let inner = image.photo_bounds::<1>(outer);
+                let inner = Surface::photo_bounds::<1>(image, outer);
                 self.trim(index, inner);
             }
         }
@@ -272,7 +270,7 @@ impl Layout {
             return;
         }
         self.zones[0].1 = Surface::Photo;
-        self.trim(0, image.photo_bounds::<GAP>(rect));
+        self.trim(0, Surface::photo_bounds::<GAP>(image, rect));
     }
 
     fn trim(&mut self, index: usize, bounds: Option<Rect>) {
@@ -398,10 +396,10 @@ mod tests {
             }
         }
         let image = Image::new(pixels.as_flattened(), 320, 192).unwrap();
-        assert_eq!(image.motion_bounds(bounds), Some(photo));
+        assert_eq!(Surface::motion_bounds(image, bounds), Some(photo));
         pixels.fill([0, 0, 0, 255]);
         let flat = Image::new(pixels.as_flattened(), 320, 192).unwrap();
-        assert_eq!(flat.motion_bounds(bounds), None);
+        assert_eq!(Surface::motion_bounds(flat, bounds), None);
     }
 
     #[test]
@@ -438,7 +436,7 @@ mod tests {
             }
         }
         let image = Image::new(pixels.as_flattened(), 128, 96).unwrap();
-        assert_eq!(image.photo_bounds::<1>(bounds), Some(photo));
+        assert_eq!(Surface::photo_bounds::<1>(image, bounds), Some(photo));
     }
 
     #[test]

@@ -32,6 +32,20 @@ impl VideoCost {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct VideoBudget {
+    pub target: usize,
+    pub intra: usize,
+    pub threads: u16,
+}
+
+impl VideoBudget {
+    pub fn parallelism(area: usize, available: usize) -> u16 {
+        let threads = area.div_ceil(1 << 21).clamp(1, 4);
+        threads.min(available) as u16
+    }
+}
+
 #[derive(Default)]
 struct Sample {
     bytes: usize,

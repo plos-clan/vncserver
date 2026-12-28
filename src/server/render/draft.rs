@@ -1,14 +1,16 @@
 use bytes::BytesMut;
 use smallvec::SmallVec;
 use std::io::Result;
-use std::time::Instant;
 
-use super::{Areas, Delta, Flow, FrameUpdate, Impact, Renderer, Snapshot};
-use crate::encoding::VideoCost;
+use super::{Areas, FrameUpdate, Impact, Plan};
 use crate::encoding::{Batch, BatchPlan, Encoded, Fidelity, Image, Surface, VideoRegion};
+use crate::encoding::{Effort, History, JpegMode, VideoCost};
 use crate::rect::Rect;
 use crate::server::areas::Merge;
-use crate::server::delta::CopyRect;
+use crate::server::datagram::Path;
+use crate::server::delivery::SEND_INTERVAL;
+use crate::server::delta::{CopyRect, Delta};
+use crate::server::framebuffer::Snapshot;
 
 #[derive(Clone, Copy)]
 pub(super) struct Region {
@@ -27,13 +29,33 @@ impl Region {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Draft {
-    pub copies: SmallVec<[(Region, CopyRect); 2]>,
-    pub videos: SmallVec<[(Region, VideoRegion); 1]>,
-    paints: Vec<(Region, Rect, Fidelity)>,
-    pub parts: Vec<Part>,
-    pub remaining: Workload,
+#[derive(Clone, Copy)]
+pub(super) struct Part {
+    pub source: Region,
+    pub tile: Rect,
+    pub kind: Surface,
+}
+
+impl Part {
+    pub fn write(
+        &mut self,
+        image: Image<'_>,
+        batch: &mut Batch<'_>,
+        output: &mut BytesMut,
+    ) -> Result<Encoded> {
+        let start = output.len();
+        let Some(tile) = batch.fit(self.tile, self.kind, start) else {
+            return Ok(Encoded::Full);
+        };
+        FrameUpdate::coordinates(output, tile.translated(self.source.rect));
+        let result = batch.encode(image, tile, self.kind, output)?;
+        if matches!(result, Encoded::Written(_)) {
+            self.tile = tile;
+        } else {
+            output.truncate(start);
+        }
+        Ok(result)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -44,6 +66,10 @@ pub(super) struct Workload {
 }
 
 impl Workload {
+    pub fn pixels(self) -> usize {
+        self.flat + self.text + self.photo
+    }
+
     fn group(&mut self, kind: Surface) -> &mut usize {
         use Surface::*;
         match kind {
@@ -52,6 +78,15 @@ impl Workload {
             Text => &mut self.text,
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct Draft {
+    pub copies: SmallVec<[(Region, CopyRect); 2]>,
+    pub videos: SmallVec<[(Region, VideoRegion); 1]>,
+    pub paints: Vec<(Region, Rect, Fidelity)>,
+    pub parts: Vec<Part>,
+    pub remaining: Workload,
 }
 
 impl Extend<Part> for Draft {
@@ -70,10 +105,76 @@ impl Draft {
             .reduce(VideoCost::combine)
     }
 
-    fn next_tile(&mut self) -> Option<Part> {
+    pub fn next_tile(&mut self) -> Option<Part> {
         let part = self.parts.pop()?;
         *self.remaining.group(part.kind) -= part.tile.area();
         Some(part)
+    }
+
+    pub fn copy_limit(&self, plan: &Plan, delta: &Delta, refresh: usize) -> usize {
+        let ceiling = plan.limits(refresh).motion;
+        let copies = &self.copies;
+        let load = self.remaining;
+        let pixels = load.pixels();
+        let (bytes, encode) = delta.patches.predict(pixels);
+        let headers = (FrameUpdate::RECTANGLE_HEADER_BYTES + 4) * copies.len();
+        let estimate = bytes + headers;
+        if estimate <= ceiling {
+            return ceiling;
+        }
+        let saved: usize = copies.iter().map(|(_, c)| c.target.area()).sum();
+        let (full, work) = delta.cost.predict(pixels + saved);
+        let faster = plan.completion(estimate, encode) < plan.completion(full, work);
+        if faster && estimate <= ceiling.saturating_mul(2) {
+            ceiling
+        } else {
+            0
+        }
+    }
+
+    pub fn batch_plan(&self, plan: &Plan, delta: &mut Delta, limit: usize) -> BatchPlan {
+        let copied = !self.copies.is_empty();
+        let moving = copied || !self.videos.is_empty();
+        let history = if moving || matches!(plan.path, Path::Media(_)) {
+            History::Linked
+        } else {
+            History::Ordered
+        };
+        let Workload { flat, text, photo } = self.remaining;
+        let ui = flat + text;
+        let area = ui + photo;
+        let estimate = flat / 24 + text / 6;
+        let cost = if !copied {
+            &mut delta.cost
+        } else {
+            &mut delta.patches
+        };
+        let room = plan.budget.map_or(limit, |link| link.bytes.min(limit));
+        let compact = plan.refresh.is_some() || !cost.fits(area, estimate, limit);
+        let mixed = photo <= area / 8;
+        let local = plan.native && (mixed || photo * 3 <= room);
+        let jpeg = if moving || local {
+            None
+        } else if plan.native || !compact && area * 3 <= room {
+            Some(JpegMode::High)
+        } else if !compact && let Some(link) = plan.budget {
+            let rate = link.bytes as f64 / SEND_INTERVAL.as_secs_f64();
+            Some(JpegMode::Adaptive(rate))
+        } else {
+            Some(JpegMode::Compact)
+        };
+        let effort = if plan.native {
+            Effort::Fastest
+        } else {
+            cost.choose(area, plan.budget, limit)
+        };
+        BatchPlan {
+            history,
+            photo_effort: delta.photos.photo_effort(photo, plan.budget),
+            effort,
+            jpeg,
+            limit,
+        }
     }
 
     pub fn flatten(&mut self) {
@@ -156,105 +257,5 @@ impl Draft {
         self.paints.clear();
         self.parts.clear();
         self.remaining = Workload::default();
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Part {
-    pub source: Region,
-    pub tile: Rect,
-    pub kind: Surface,
-}
-
-impl Part {
-    fn write(
-        &mut self,
-        image: Image<'_>,
-        batch: &mut Batch<'_>,
-        output: &mut BytesMut,
-    ) -> Result<Encoded> {
-        let start = output.len();
-        let Some(tile) = batch.fit(self.tile, self.kind, start) else {
-            return Ok(Encoded::Full);
-        };
-        FrameUpdate::coordinates(output, tile.translated(self.source.rect));
-        let result = batch.encode(image, tile, self.kind, output)?;
-        if matches!(result, Encoded::Written(_)) {
-            self.tile = tile;
-        } else {
-            output.truncate(start);
-        }
-        Ok(result)
-    }
-}
-
-impl Renderer {
-    pub(super) fn write_parts(&mut self, plan: BatchPlan, mut sent: u16) -> Result<u16> {
-        let draft = &mut self.draft;
-        let output = &mut self.output;
-        let start = output.len();
-        let mut pixels = 0;
-        let mut photos = 0;
-        let clock = Instant::now();
-        let limit = plan.limit;
-        let paged = self.page.is_some();
-        let available = u16::MAX - u16::from(paged);
-        let filling = self.flow == Flow::Stream && paged;
-        let mut batch = self.encoder.batch(plan);
-        while let Some(mut part) = draft.next_tile() {
-            if output.len() >= limit || sent == available {
-                draft.extend([part]);
-                break;
-            }
-            let image = part.source.image(&self.pixels)?;
-            let original = part.tile;
-            let result = part.write(image, &mut batch, output)?;
-            let Encoded::Written(fidelity) = result else {
-                let room = limit - output.len();
-                let fits = filling && room > limit / 2;
-                if (sent == 0 || fits)
-                    && let Some(tile) = batch.partition(original, room)
-                {
-                    let remainder = original.without(tile);
-                    draft.extend(remainder.map(|tile| Part { tile, ..part }));
-                    draft.extend([Part { tile, ..part }]);
-                    continue;
-                }
-                draft.extend([part]);
-                break;
-            };
-            if original != part.tile {
-                let rest = original.without(part.tile);
-                draft.extend(rest.map(|tile| Part { tile, ..part }));
-            }
-            pixels += part.tile.area();
-            if matches!(
-                part.kind,
-                Surface::Photo | Surface::Gradient | Surface::Illustration
-            ) {
-                photos += part.tile.area();
-            }
-            let target = part.tile.translated(part.source.rect);
-            draft.paints.push((part.source, target, fidelity));
-            sent += 1;
-        }
-        let publish = paged || draft.parts.is_empty();
-        batch.finish(publish);
-        let bytes = publish.then_some(output.len() - start);
-        let repair = self
-            .page
-            .as_ref()
-            .is_some_and(|page| page.scope.capture == super::Capture::Repair);
-        let cost = if repair {
-            &mut self.delta.refinement
-        } else if !draft.copies.is_empty() {
-            &mut self.delta.patches
-        } else if photos > pixels / 2 {
-            &mut self.delta.photos
-        } else {
-            &mut self.delta.cost
-        };
-        cost.record(pixels, bytes, clock.elapsed());
-        Ok(sent)
     }
 }

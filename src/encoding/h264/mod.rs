@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use worker::Worker;
 
 use budget::History;
-pub(crate) use budget::{FrameKind, VideoCost};
+pub(crate) use budget::{FrameKind, VideoBudget, VideoCost};
 use i420::I420;
 use stream::Stream;
 
@@ -28,20 +28,6 @@ pub(crate) struct VideoFrame<'a> {
     pub image: Image<'a>,
     pub region: VideoRegion,
     pub budget: VideoBudget,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct VideoBudget {
-    pub target: usize,
-    pub intra: usize,
-    pub threads: u16,
-}
-
-impl VideoBudget {
-    pub fn parallelism(area: usize, available: usize) -> u16 {
-        let threads = area.div_ceil(1 << 21).clamp(1, 4);
-        threads.min(available) as u16
-    }
 }
 
 pub(crate) enum Picture {

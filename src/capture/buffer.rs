@@ -4,10 +4,9 @@ use std::os::fd::AsFd;
 use vncserver::rect::Rect;
 use vncserver::server::{Framebuffer, framebuffer::BgraImage};
 
+use wayland_client::QueueHandle;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_shm::{Format, WlShm};
-use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::{QueueHandle, delegate_noop};
 
 use super::Capture;
 use super::damage::DamageTracker;
@@ -51,10 +50,9 @@ impl ShmBuffer {
         shm: &WlShm,
         queue: &QueueHandle<Capture>,
     ) -> &'a mut Self {
-        let slot = match slot {
-            Some(buffer) if buffer.layout == layout => return buffer,
-            slot => slot,
-        };
+        if slot.as_ref().is_some_and(|buffer| buffer.layout == layout) {
+            return slot.as_mut().unwrap();
+        }
         let bounds = layout.bounds;
         let size = layout.stride * u32::from(bounds.height);
         let fd = memfd_create("capture", MemfdFlags::CLOEXEC).expect("memfd_create");
@@ -103,6 +101,3 @@ impl Drop for ShmBuffer {
         self.proxy.destroy();
     }
 }
-
-delegate_noop!(Capture: ignore WlShmPool);
-delegate_noop!(Capture: ignore WlBuffer);
