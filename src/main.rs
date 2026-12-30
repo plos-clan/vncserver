@@ -1,12 +1,9 @@
-mod capture;
-mod input;
+use std::io;
+use std::net::Ipv4Addr;
 
-use std::pin::pin;
-
-use crate::capture::{Capture, CaptureHandle};
-use crate::input::Input;
 use argh::FromArgs;
-use vncserver::server::VncServer;
+use tokio::net::TcpListener;
+use vncserver::{Capture, KeyboardMode, VncServer};
 
 #[derive(FromArgs)]
 #[argh(description = "Wayland VNC server")]
@@ -22,30 +19,19 @@ struct Config {
     #[argh(option, short = 'w')]
     #[argh(description = "VNC password (no authentication when omitted)")]
     password: Option<String>,
+
+    #[argh(option, default = "KeyboardMode::Auto")]
+    #[argh(description = "keyboard input: auto (default), uinput or disabled")]
+    keyboard: KeyboardMode,
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+async fn main() -> io::Result<()> {
     let config: Config = argh::from_env();
-
-    let CaptureHandle {
-        framebuffer,
-        pointer,
-        clipboard,
-        mut clipboard_updates,
-        ready,
-    } = Capture::start();
-
-    let (server, events) = VncServer::new(framebuffer, config.name, config.password);
-    let input = Input { pointer, clipboard };
-    let mut worker = tokio::task::spawn_blocking(move || input.run(events));
-    ready.await.expect("initial capture");
-    let mut listen = pin!(server.listen(config.port));
-    loop {
-        tokio::select! {
-            result = &mut listen => return result.expect("listen"),
-            result = &mut worker => return result.expect("input worker"),
-            Some(text) = clipboard_updates.recv() => server.send_cut_text_to_all(text),
-        }
-    }
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, config.port)).await?;
+    let (server, desktop) = VncServer::new(config.name, config.password);
+    let keyboard = config.keyboard;
+    let capture = tokio::task::spawn_blocking(move || Capture::run(desktop, keyboard));
+    server.run(listener).await?;
+    capture.await?
 }

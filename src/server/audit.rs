@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::protocol::DisplayCommand;
-use crate::rect::Rect;
+use crate::frame::Rect;
 
 pub(super) type AuditOutput = Arc<Mutex<dyn Write + Send>>;
 
@@ -26,11 +26,11 @@ pub(super) struct Audit {
     authentication: &'static str,
     started: Instant,
     access: Access,
-    pub phase: &'static str,
+    pub(super) phase: &'static str,
 }
 
 impl Audit {
-    pub fn new(
+    pub(super) fn new(
         output: AuditOutput,
         id: usize,
         peer: SocketAddr,
@@ -51,7 +51,7 @@ impl Audit {
         audit
     }
 
-    pub fn authentication(&mut self, result: Result<&str, &str>) {
+    pub(super) fn authentication(&mut self, result: Result<&str, &str>) {
         let (access, reason) = match result {
             Ok(reason) => (Access::Granted, reason),
             Err(reason) => (Access::Denied, reason),
@@ -60,7 +60,7 @@ impl Audit {
         self.record("authentication_result", format_args!("reason={reason}"));
     }
 
-    pub fn connected(&mut self, shared: u8, bounds: Rect) {
+    pub(super) fn connected(&mut self, shared: u8, bounds: Rect) {
         self.access = Access::Connected;
         self.phase = "session";
         let width = bounds.width;
@@ -71,7 +71,7 @@ impl Audit {
         );
     }
 
-    pub fn parameters(&self, message: &DisplayCommand) {
+    pub(super) fn parameters(&self, message: &DisplayCommand) {
         let encodings = match message {
             DisplayCommand::SetPixelFormat(format) => {
                 return self.record("pixel_format", format_args!("value={format:?}"));
@@ -86,7 +86,7 @@ impl Audit {
         self.record("encodings", fields);
     }
 
-    pub fn close(&mut self, error: Option<&io::Error>, reason: &'static str) {
+    pub(super) fn close(&mut self, error: Option<&io::Error>, reason: &'static str) {
         if self.access == Access::Closed {
             return;
         }
@@ -102,7 +102,7 @@ impl Audit {
         self.access = Access::Closed;
     }
 
-    pub fn record(&self, event: &'static str, fields: fmt::Arguments<'_>) {
+    pub(super) fn record(&self, event: &'static str, fields: fmt::Arguments<'_>) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();

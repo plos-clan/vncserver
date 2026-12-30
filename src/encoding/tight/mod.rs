@@ -6,37 +6,23 @@ use std::io::{self, Result};
 
 use super::compression::{Compression, Stream, Window};
 use super::palette::IndexedPalette;
-use super::{Encoded, Fidelity, Image, PixelFormat, Rgba};
+use super::{Encoded, Fidelity, PixelFormat};
+use crate::frame::Image;
 use gradient::Gradient;
 use jpeg::Entropy;
 pub(super) use jpeg::JpegSettings;
 
 pub(super) enum Filter {
     Text,
-    Continuous,
+    Gradient,
     Copy,
     Jpeg(JpegSettings),
 }
 
 pub(super) struct Format {
-    pub pixels: PixelFormat,
-    pub compression: Compression,
-    pub filter: Filter,
-}
-
-impl Format {
-    fn write_pixels(&self, pixels: &[Rgba], output: &mut BytesMut) {
-        if !self.pixels.tight_rgb() {
-            self.pixels.translate(pixels, output);
-            return;
-        }
-        let start = output.len();
-        output.resize(start + pixels.len() * 3, 0);
-        let target = output[start..].as_chunks_mut::<3>().0;
-        for (source, target) in pixels.iter().zip(target) {
-            target.copy_from_slice(&source[..3]);
-        }
-    }
+    pub(super) pixels: PixelFormat,
+    pub(super) compression: Compression,
+    pub(super) filter: Filter,
 }
 
 #[derive(Clone, Copy)]
@@ -118,17 +104,14 @@ impl TightEncoder {
         format: &Format,
         output: &mut BytesMut,
     ) -> Result<()> {
-        let predict = matches!(format.filter, Filter::Continuous)
-            && format.pixels.tight_rgb()
-            && image.correlated();
-        let channel = if predict {
+        let channel = if matches!(format.filter, Filter::Gradient) {
             output.extend_from_slice(&[0x70, 2]);
             Gradient::new(image).write(&mut self.data);
             Channel::Gradient
         } else {
             output.put_u8(0);
             self.data.clear();
-            format.write_pixels(image.pixels, &mut self.data);
+            format.pixels.write_tight(image.pixels, &mut self.data);
             Channel::Copy
         };
         self.write_block(Block::Stream(channel, format.compression), output)
@@ -137,25 +120,29 @@ impl TightEncoder {
     fn indexed(&mut self, width: usize, fmt: &Format, dst: &mut BytesMut) -> Result<()> {
         let colors = &self.palette.colors;
         if colors.len() == 1 {
-            dst.put_u8(0x80);
-            fmt.write_pixels(colors, dst);
+            fmt.pixels.fill(colors[0], dst);
             return Ok(());
         }
         let bitmap = colors.len() == 2;
         let control = if bitmap { 0x50 } else { 0x60 };
         dst.extend_from_slice(&[control, 1, (colors.len() - 1) as u8]);
-        fmt.write_pixels(colors, dst);
+        fmt.pixels.write_tight(colors, dst);
         if !bitmap {
             let block = Block::Stream(Channel::Palette, fmt.compression);
             return self.write_block(block, dst);
         }
+        let pack = |bits: &[u8]| bits.iter().fold(0, |value, &bit| value << 1 | bit);
         let mut written = 0;
+        let tail = width % 8;
         for start in (0..self.data.len()).step_by(width) {
             let end = start + width;
-            for offset in (start..end).step_by(8) {
-                let group = &self.data[offset..end.min(offset + 8)];
-                let value = group.iter().fold(0, |mask, &bit| mask << 1 | bit);
-                self.data[written] = value << (8 - group.len());
+            let split = end - tail;
+            for offset in (start..split).step_by(8) {
+                self.data[written] = pack(&self.data[offset..offset + 8]);
+                written += 1;
+            }
+            if tail > 0 {
+                self.data[written] = pack(&self.data[split..end]) << (8 - tail);
                 written += 1;
             }
         }

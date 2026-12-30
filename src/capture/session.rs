@@ -1,40 +1,111 @@
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-
-use rustix::event::{PollFd, PollFlags, poll};
-use rustix::io::Errno;
-use tokio::sync::{mpsc, oneshot};
-use vncserver::server::Framebuffer;
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use tokio::io::{Interest, Ready, unix::AsyncFd};
+use tokio::sync::mpsc;
+use wayland_client::backend::WaylandError;
+use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy};
 use wayland_client::{delegate_dispatch, delegate_noop};
+use xkbcommon::xkb::Keysym;
 
-use super::backend::{self, Backend, ExtSession, Session, WlrSession};
+use super::Queue;
+use super::backend::{self, Backend, ExtSession, Session, WlrFrame};
 use super::buffer::ShmBuffer;
-use super::channel::{EventReceiver, EventSender};
 use super::clipboard::{
     Clipboard, ExtDataControlDeviceV1, ExtDataControlManagerV1, ExtDataControlOfferV1,
     ExtDataControlSourceV1,
 };
-use super::pointer::{Pointer, PointerInput, PointerManager, ZwlrVirtualPointerV1};
+use super::keyboard::{Keyboard, KeyboardMode};
+use super::pointer::{Pointer, PointerManager, ZwlrVirtualPointerV1};
+use crate::frame::RowOrder;
+use crate::server::{Desktop, PointerEvent, ServerEvent};
 
-pub struct CaptureHandle {
-    pub framebuffer: Framebuffer,
-    pub pointer: EventSender<PointerInput>,
-    pub clipboard: EventSender<String>,
-    pub clipboard_updates: mpsc::UnboundedReceiver<String>,
-    pub ready: oneshot::Receiver<()>,
+struct EventLoop<'a> {
+    queue: EventQueue<Capture>,
+    socket: AsyncFd<BorrowedFd<'a>>,
 }
 
-struct Receivers {
-    pointer: EventReceiver<PointerInput>,
-    clipboard: EventReceiver<String>,
+impl EventLoop<'_> {
+    fn run(&mut self, mut session: Capture) -> io::Result<()> {
+        let queue = self.queue.handle();
+        let runtime = tokio::runtime::Handle::current();
+        let mut batch = Vec::with_capacity(32);
+        loop {
+            let pending = self.queue.dispatch_pending(&mut session);
+            pending.map_err(io::Error::other)?;
+            let deadline = session.advance(&queue);
+            let receive = self.receive(&mut session.desktop.events, &mut batch, deadline);
+            if !runtime.block_on(receive)? {
+                return Ok(());
+            }
+            for event in batch.drain(..) {
+                session.input(event, &queue);
+            }
+        }
+    }
+
+    async fn receive(
+        &mut self,
+        events: &mut mpsc::UnboundedReceiver<ServerEvent>,
+        batch: &mut Vec<ServerEvent>,
+        deadline: Option<Instant>,
+    ) -> io::Result<bool> {
+        let interest = match self.queue.flush() {
+            Ok(()) => Interest::READABLE,
+            Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                Interest::READABLE | Interest::WRITABLE
+            }
+            Err(error) => return Err(io::Error::other(error)),
+        };
+        let wait = Self::wait(&self.queue, &self.socket, interest, deadline);
+        let limit = batch.capacity();
+        tokio::select! {
+            result = wait => result.map(|_| true),
+            count = events.recv_many(batch, limit) => Ok(count != 0),
+        }
+    }
+
+    async fn wait(
+        queue: &EventQueue<Capture>,
+        socket: &AsyncFd<BorrowedFd<'_>>,
+        interest: Interest,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        let Some(guard) = queue.prepare_read() else {
+            return Ok(());
+        };
+        let wait = socket.ready(interest);
+        let mut ready = if let Some(at) = deadline {
+            let Ok(result) = tokio::time::timeout_at(at.into(), wait).await else {
+                return Ok(());
+            };
+            result?
+        } else {
+            wait.await?
+        };
+        if ready.ready().is_writable() {
+            ready.clear_ready_matching(Ready::WRITABLE);
+        }
+        if !ready.ready().is_readable() {
+            return Ok(());
+        }
+        match guard.read() {
+            Ok(_) => {}
+            Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                ready.clear_ready_matching(Ready::READABLE);
+            }
+            Err(error) => return Err(io::Error::other(error)),
+        }
+        Ok(())
+    }
 }
 
 struct Retry {
@@ -59,50 +130,16 @@ impl Drop for Output {
 }
 
 pub(super) struct ActiveOutput {
-    pub session: Session,
-    pub buffer: Option<ShmBuffer>,
+    pub(super) session: Option<Session>,
+    pub(super) buffer: Option<ShmBuffer>,
     pointer: Option<Pointer>,
     output: Output,
 }
 
 impl ActiveOutput {
-    fn request(&mut self, shm: &WlShm, queue: &QueueHandle<Capture>) {
-        match &mut self.session {
-            Session::Ext(ext) => ext.request(&mut self.buffer, shm, queue),
-            Session::Wlr(wlr) => wlr.request(&self.output.proxy, queue),
-        }
-    }
-
-    fn pointer_input(
-        &mut self,
-        input: PointerInput,
-        manager: &PointerManager,
-        queue: &QueueHandle<Capture>,
-    ) {
-        let event = match (input, &mut self.pointer) {
-            (PointerInput::Disconnect(id), Some(pointer)) => {
-                return pointer.disconnect(id);
-            }
-            (PointerInput::Disconnect(_), None) => return,
-            (PointerInput::Sample(event), _) => event,
-        };
-        let Some(buffer) = &self.buffer else { return };
-        if buffer.orientation.is_none() {
-            return;
-        }
-        let output = &self.output.proxy;
-        let pointer = self
-            .pointer
-            .get_or_insert_with(|| Pointer::for_output(manager, output, queue));
-        let bounds = buffer.layout.bounds;
-        pointer.handle(event, [bounds.width, bounds.height]);
-    }
-
-    pub fn damage<T: Into<i64>>(&mut self, region: [T; 4]) {
+    pub(super) fn damage<T: Into<i64>>(&mut self, region: [T; 4]) {
         if let Some(buffer) = &mut self.buffer {
-            buffer
-                .damage
-                .add(buffer.layout.bounds, region.map(Into::into));
+            buffer.damage(region.map(Into::into));
         }
     }
 }
@@ -112,98 +149,54 @@ pub struct Capture {
     backend: Backend,
     outputs: Vec<Output>,
     pub(super) active: Option<ActiveOutput>,
-    inputs: Receivers,
+    keyboard: Option<Keyboard>,
     pointers: Option<PointerManager>,
     pub(super) clipboard: Option<Clipboard>,
-    framebuffer: Framebuffer,
-    ready: Option<oneshot::Sender<()>>,
+    desktop: Desktop,
 }
 
 impl Capture {
-    pub fn start() -> CaptureHandle {
-        let framebuffer = Framebuffer::new(1, 1);
-        let captured = framebuffer.clone();
-        let (outgoing, clipboard_updates) = mpsc::unbounded_channel();
-        let (ready_sender, ready_receiver) = oneshot::channel();
-
-        let (pointer_sender, pointer_receiver) = EventSender::channel();
-        let (clipboard_sender, clipboard_receiver) = EventSender::channel();
-
-        let runtime = tokio::runtime::Handle::current();
-        std::thread::spawn(move || {
-            let _guard = runtime.enter();
-            let receivers = Receivers {
-                pointer: pointer_receiver,
-                clipboard: clipboard_receiver,
-            };
-            Self::run(captured, receivers, outgoing, ready_sender);
-        });
-
-        CaptureHandle {
-            framebuffer,
-            pointer: pointer_sender,
-            clipboard: clipboard_sender,
-            clipboard_updates,
-            ready: ready_receiver,
-        }
-    }
-
-    fn run(
-        framebuffer: Framebuffer,
-        inputs: Receivers,
-        clipboard_sender: mpsc::UnboundedSender<String>,
-        ready: oneshot::Sender<()>,
-    ) {
-        let connection = Connection::connect_to_env().expect("Wayland connection");
-        let (globals, mut queue) =
-            registry_queue_init::<Self>(&connection).expect("Wayland registry");
+    pub fn run(desktop: Desktop, mode: KeyboardMode) -> io::Result<()> {
+        let keyboard = mode.open()?;
+        let connection = Connection::connect_to_env().map_err(io::Error::other)?;
+        let registry = registry_queue_init::<Self>(&connection);
+        let (globals, queue) = registry.map_err(io::Error::other)?;
         let qh = queue.handle();
-        let shm = globals.bind(&qh, 1..=1, ()).expect("wl_shm");
-        let pointers = globals.bind(&qh, 2..=2, ()).ok();
-        let clipboard = Clipboard::bind(&globals, &qh, clipboard_sender);
-        let mut capture = Self {
-            shm,
-            backend: Backend::bind(&globals, &qh),
+        let mut session = Self {
+            shm: globals.bind(&qh, 1..=1, ()).map_err(io::Error::other)?,
+            backend: Backend::bind(&globals, &qh)?,
             outputs: Vec::new(),
             active: None,
-            inputs,
-            pointers,
-            clipboard,
-            framebuffer,
-            ready: Some(ready),
+            pointers: globals.bind(&qh, 2..=2, ()).ok(),
+            clipboard: Clipboard::bind(&globals, &qh, desktop.clipboard.clone()),
+            keyboard,
+            desktop,
         };
+        session.discover(&globals, &qh);
+        let socket = unsafe { AsyncFd::register(connection.as_fd())? };
+        let mut pump = EventLoop { queue, socket };
+        pump.run(session)
+    }
+
+    fn discover(&mut self, globals: &GlobalList, queue: &Queue) {
+        let registry = globals.registry();
         globals.contents().with_list(|list| {
-            for global in list
-                .iter()
-                .filter(|g| g.interface == WlOutput::interface().name)
-            {
-                capture.add_output(globals.registry(), global.name, global.version, &qh);
+            let interface = WlOutput::interface().name;
+            for global in list.iter().filter(|g| g.interface == interface) {
+                self.add_output(registry, global.name, global.version, queue);
             }
         });
-        loop {
-            queue
-                .dispatch_pending(&mut capture)
-                .expect("Wayland dispatch");
-            capture.drain_inputs(&qh);
-            let deadline = capture.advance(&qh);
-            capture.wait(&queue, deadline);
-        }
     }
 
     fn remove_output(&mut self, name: u32) {
         if self.active.as_ref().is_some_and(|a| a.output.name == name) {
             self.active = None;
+            self.desktop.suspend();
         }
         self.outputs.retain(|output| output.name != name);
     }
 
-    fn add_output(
-        &mut self,
-        registry: &WlRegistry,
-        name: u32,
-        version: u32,
-        queue: &QueueHandle<Self>,
-    ) {
+    fn add_output(&mut self, wl: &WlRegistry, name: u32, version: u32, queue: &Queue) {
         if self.outputs.iter().any(|output| output.name == name) {
             return;
         }
@@ -214,7 +207,7 @@ impl Capture {
         {
             return;
         }
-        let proxy = registry.bind(name, version.min(3), queue, ());
+        let proxy = wl.bind(name, version.min(3), queue, ());
         let output = Output {
             name,
             proxy,
@@ -227,6 +220,7 @@ impl Capture {
         let Some(active) = self.active.take() else {
             return;
         };
+        self.desktop.suspend();
         let mut output = active.output;
         let delay = match &output.retry {
             Some(retry) => (retry.delay * 2).min(Duration::from_secs(5)),
@@ -239,7 +233,7 @@ impl Capture {
         self.outputs.push(output);
     }
 
-    fn select_output(&mut self, queue: &QueueHandle<Self>) -> Option<Instant> {
+    fn select_output(&mut self) -> Option<Instant> {
         let deadlines = self
             .outputs
             .iter()
@@ -251,9 +245,8 @@ impl Capture {
             return Some(at);
         }
         let output = self.outputs.remove(index);
-        let session = self.backend.open(&output.proxy, queue);
         let active = ActiveOutput {
-            session,
+            session: None,
             output,
             buffer: None,
             pointer: None,
@@ -262,85 +255,90 @@ impl Capture {
         None
     }
 
-    fn advance(&mut self, queue: &QueueHandle<Self>) -> Option<Instant> {
-        let deadline = if self.active.is_none() {
-            self.select_output(queue)
-        } else {
-            None
-        };
-        if let Some(active) = &mut self.active {
-            active.request(&self.shm, queue);
-        } else if let Some(ready) = self.ready.take() {
-            let _ = ready.send(());
+    fn advance(&mut self, queue: &Queue) -> Option<Instant> {
+        loop {
+            if self.active.is_none()
+                && let Some(at) = self.select_output()
+            {
+                return Some(at);
+            }
+            let active = self.active.as_mut()?;
+            let open = || self.backend.open(&active.output.proxy, queue);
+            let Session::Ext(ext) = active.session.get_or_insert_with(open) else {
+                return None;
+            };
+            let Err(error) = ext.request(&mut active.buffer, &self.shm, queue) else {
+                return None;
+            };
+            eprintln!("Cannot prepare capture: {error}");
+            self.retry_output();
         }
-        deadline
     }
 
-    fn drain_inputs(&mut self, queue: &QueueHandle<Self>) {
-        self.inputs.pointer.drain(|input| {
-            if let (Some(active), Some(manager)) = (&mut self.active, &self.pointers) {
-                active.pointer_input(input, manager, queue);
+    fn input(&mut self, event: ServerEvent, queue: &Queue) {
+        use ServerEvent::*;
+        let result = match event {
+            PointerMove(event) => return self.pointer(event, queue),
+            CutText { text, .. } if let Some(clipboard) = &mut self.clipboard => {
+                return clipboard.set_selection(text, queue);
             }
-        });
-        self.inputs.clipboard.drain(|text| {
-            if let Some(clipboard) = &mut self.clipboard {
-                clipboard.set_selection(text, queue);
+            KeyPress {
+                client_id,
+                key,
+                down,
+            } if let Some(input) = &mut self.keyboard => {
+                input.transition(client_id, Keysym::new(key), down)
             }
-        });
-    }
-
-    fn wait(&self, queue: &EventQueue<Self>, deadline: Option<Instant>) {
-        use std::io::ErrorKind;
-        use wayland_client::backend::WaylandError;
-        let events = match queue.flush() {
-            Ok(()) => PollFlags::IN,
-            Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
-                PollFlags::IN | PollFlags::OUT
-            }
-            Err(error) => panic!("Wayland flush: {error}"),
+            ClientDisconnected { client_id } => self.disconnect(client_id),
+            ClientConnected { .. } | CutText { .. } | KeyPress { .. } => return,
         };
-        let Some(guard) = queue.prepare_read() else {
+        if let Err(error) = result {
+            self.keyboard = None;
+            eprintln!("Keyboard disabled after uinput write failed: {error}");
+        }
+    }
+
+    fn disconnect(&mut self, client: usize) -> io::Result<()> {
+        if let Some(output) = &mut self.active
+            && let Some(pointer) = &mut output.pointer
+        {
+            pointer.disconnect(client);
+        }
+        if let Some(keyboard) = &mut self.keyboard {
+            keyboard.disconnect(client)?;
+        }
+        Ok(())
+    }
+
+    fn pointer(&mut self, event: PointerEvent, queue: &Queue) {
+        let Some(active) = &mut self.active else {
             return;
         };
-        let mut fds = [
-            PollFd::from_borrowed_fd(guard.connection_fd(), events),
-            PollFd::from_borrowed_fd(self.inputs.pointer.poll_fd(), PollFlags::IN),
-            PollFd::from_borrowed_fd(self.inputs.clipboard.poll_fd(), PollFlags::IN),
-        ];
-        let timeout = deadline.map(|at| {
-            at.saturating_duration_since(Instant::now())
-                .try_into()
-                .unwrap()
-        });
-        match poll(&mut fds, timeout.as_ref()) {
-            Ok(_) => {}
-            Err(Errno::INTR) => return,
-            Err(error) => panic!("Wayland poll: {error}"),
-        }
-        if fds[0]
-            .revents()
-            .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP)
-        {
-            match guard.read() {
-                Ok(_) => {}
-                Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(error) => panic!("Wayland read: {error}"),
-            }
-        }
+        let Some(manager) = &self.pointers else {
+            return;
+        };
+        let buffer = active.buffer.as_ref().filter(|b| b.order.is_some());
+        let Some(buffer) = buffer else { return };
+        let output = &active.output.proxy;
+        let pointer = active
+            .pointer
+            .get_or_insert_with(|| Pointer::new(manager, output, queue));
+        let bounds = buffer.layout.bounds;
+        pointer.handle(event, [bounds.width, bounds.height]);
     }
 
-    pub(super) fn publish(&mut self, inverted: bool) {
+    pub(super) fn publish(&mut self, order: RowOrder) {
         let Some(active) = &mut self.active else {
             return;
         };
         let Some(buffer) = &mut active.buffer else {
             return;
         };
-        buffer.publish(&self.framebuffer, inverted);
-        active.output.retry = None;
-        if let Some(ready) = self.ready.take() {
-            let _ = ready.send(());
+        if let Err(error) = buffer.publish(&mut self.desktop, order) {
+            eprintln!("Invalid captured frame: {error}");
+            return self.retry_output();
         }
+        active.output.retry = None;
     }
 }
 
@@ -351,7 +349,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for Capture {
         event: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
-        queue: &QueueHandle<Self>,
+        queue: &Queue,
     ) {
         match event {
             wl_registry::Event::Global {
@@ -377,10 +375,10 @@ delegate_noop!(Capture: ignore ZwlrVirtualPointerV1);
 delegate_noop!(Capture: ignore backend::ExtImageCopyCaptureManagerV1);
 delegate_noop!(Capture: ignore backend::ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(Capture: ignore backend::ExtImageCaptureSourceV1);
-delegate_noop!(Capture: ignore backend::ZwlrScreencopyManagerV1);
+delegate_noop!(Capture: ignore backend::WlrManager);
 delegate_dispatch!(Capture: [backend::ExtImageCopyCaptureSessionV1: ()] => ExtSession);
 delegate_dispatch!(Capture: [backend::ExtImageCopyCaptureFrameV1: ()] => ExtSession);
-delegate_dispatch!(Capture: [backend::ZwlrScreencopyFrameV1: ()] => WlrSession);
+delegate_dispatch!(Capture: [backend::ZwlrScreencopyFrameV1: ()] => WlrFrame);
 
 delegate_noop!(Capture: ignore WlSeat);
 delegate_noop!(Capture: ignore ExtDataControlManagerV1);

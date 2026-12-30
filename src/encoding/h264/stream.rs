@@ -4,12 +4,14 @@ use openh264_sys2::*;
 use std::io::{Error, Result};
 use std::ptr::{self, NonNull};
 use std::slice;
+use yuv::YuvRange;
 
-use super::VideoBudget;
-use super::i420::Samples;
+use super::i420::I420;
+use super::{Encoded, VideoBudget};
 
 pub(crate) struct Stream {
     frame: Box<SFrameBSInfo>,
+    pub(super) format: I420,
     pub(super) threads: u16,
     handle: NonNull<ISVCEncoder>,
 }
@@ -23,7 +25,7 @@ impl Drop for Stream {
 }
 
 impl Stream {
-    pub(super) fn new(yuv: &Samples, rate: &VideoBudget, max_qp: u8) -> Result<Self> {
+    pub(super) fn new(format: I420, rate: &VideoBudget, max_qp: u8) -> Result<Self> {
         let mut raw = ptr::null_mut();
         let status = unsafe { APILoader::WelsCreateSVCEncoder(&mut raw) };
         if status != 0 {
@@ -32,6 +34,7 @@ impl Stream {
         let handle = NonNull::new(raw).ok_or_else(|| Error::other("missing encoder"))?;
         let mut stream = Self {
             handle,
+            format,
             frame: Box::default(),
             threads: rate.threads,
         };
@@ -43,7 +46,7 @@ impl Stream {
         }
         let mut level = WELS_LOG_ERROR;
         stream.option(ENCODER_OPTION_TRACE_LEVEL, &mut level)?;
-        Self::configure(&mut config, yuv, rate, max_qp);
+        stream.configure(&mut config, rate, max_qp);
         let status = unsafe { api.InitializeExt.unwrap()(raw, &config) };
         if status != 0 {
             return Err(Error::other("OpenH264 initialization failed"));
@@ -51,14 +54,9 @@ impl Stream {
         Ok(stream)
     }
 
-    fn configure(
-        config: &mut SEncParamExt,
-        samples: &Samples<'_>,
-        rate: &VideoBudget,
-        ceiling: u8,
-    ) {
-        let width = samples.pitch;
-        let height = samples.rows;
+    fn configure(&self, config: &mut SEncParamExt, rate: &VideoBudget, ceiling: u8) {
+        let width = self.format.pitch as i32;
+        let height = self.format.rows as i32;
         let area = f64::from(width * height);
         let density = area / rate.target.max(1) as f64;
         let intra = area / rate.intra.max(1) as f64;
@@ -96,6 +94,7 @@ impl Stream {
         layer.iSpatialBitrate = config.iTargetBitrate;
         layer.iMaxSpatialBitrate = config.iTargetBitrate;
         layer.bVideoSignalTypePresent = true;
+        layer.bFullRange = self.format.range == YuvRange::Full;
         layer.uiVideoFormat = VF_UNDEF as u8;
         layer.bColorDescriptionPresent = true;
         layer.uiColorPrimaries = CP_SMPTE170M as u8;
@@ -117,7 +116,7 @@ impl Stream {
         Ok(())
     }
 
-    pub fn feedback(&mut self, delivered: bool) -> Result<()> {
+    pub(super) fn feedback(&mut self, delivered: bool) -> Result<()> {
         let mut feedback = SDeliveryStatus {
             bDeliveryFlag: delivered,
             ..Default::default()
@@ -125,14 +124,10 @@ impl Stream {
         self.option(ENCODER_OPTION_DELIVERY_STATUS, &mut feedback)
     }
 
-    pub(super) fn encode(&mut self, samples: Samples<'_>) -> Result<(usize, bool)> {
-        let Samples {
-            y,
-            u,
-            v,
-            pitch,
-            rows,
-        } = samples;
+    pub(super) fn encode(&mut self, pixels: &mut [u8]) -> Result<Encoded> {
+        let [y, u, v] = self.format.planes(pixels);
+        let pitch = self.format.pitch as i32;
+        let rows = self.format.rows as i32;
         let planes = [
             y.as_mut_ptr(),
             u.as_mut_ptr(),
@@ -156,12 +151,13 @@ impl Stream {
         if info.iFrameSizeInBytes <= 0 || info.eFrameType == videoFrameTypeSkip {
             return Err(Error::other("OpenH264 produced no frame"));
         }
-        let size = info.iFrameSizeInBytes as usize;
-        let key = info.eFrameType == videoFrameTypeIDR;
-        Ok((size, key))
+        Ok(Encoded {
+            bytes: info.iFrameSizeInBytes as usize,
+            independent: info.eFrameType == videoFrameTypeIDR,
+        })
     }
 
-    pub fn write(&self, output: &mut BytesMut) -> Result<()> {
+    pub(crate) fn write(&self, output: &mut BytesMut) -> Result<()> {
         let info = &self.frame;
         let size = info.iFrameSizeInBytes as usize;
         let key = info.eFrameType == videoFrameTypeIDR;

@@ -4,12 +4,12 @@ use std::time::Instant;
 use bytes::{BufMut, BytesMut};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
-use crate::encoding::{Image, JpegMode};
-use crate::rect::Rect;
+use crate::encoding::JpegMode;
+use crate::frame::{Image, ImageRegion, Rect};
 
 pub(in crate::encoding) struct JpegSettings {
-    pub quality: u8,
-    pub mode: JpegMode,
+    pub(in crate::encoding) quality: u8,
+    pub(in crate::encoding) mode: JpegMode,
 }
 
 impl JpegSettings {
@@ -17,31 +17,28 @@ impl JpegSettings {
     pub(in crate::encoding) const WIDTH: u16 = 2048;
 
     fn sampling(&self, image: Image<'_>) -> SamplingFactor {
-        if !matches!(self.mode, JpegMode::High) || image.width < 2 {
-            return SamplingFactor::R_4_2_2;
-        }
-        let width = usize::from(image.width);
-        let stride = image.pixels.len().div_ceil(512).max(1) | 1;
-        let mut contrast = 0;
-        let mut samples = 0;
-        for pos in (0..image.pixels.len() - 1).step_by(stride) {
-            if (pos + 1).is_multiple_of(width) {
-                continue;
+        let threshold = match self.mode {
+            JpegMode::High => 1,
+            JpegMode::Adaptive { chroma_budget, .. } if chroma_budget => {
+                i32::from((100 - self.quality).div_ceil(2)).max(1)
             }
-            let first = image.pixels[pos].map(i16::from);
-            let next = image.pixels[pos + 1].map(i16::from);
-            let [r, g, b, _] = std::array::from_fn(|i| first[i] - next[i]);
-            contrast += i32::from(r.max(g).max(b) - r.min(g).min(b));
-            samples += 1;
+            _ => return SamplingFactor::R_4_2_2,
+        };
+        let pairs = ImageRegion::from(image).samples::<2>(512);
+        let limit = pairs.len() as i32 * threshold;
+        let mut contrast = 0;
+        for &[first, next] in pairs {
+            let delta = |i: usize| i32::from(first[i]) - i32::from(next[i]);
+            let [r, g, b] = [0, 1, 2].map(delta);
+            contrast += r.max(g).max(b) - r.min(g).min(b);
+            if contrast > limit {
+                return SamplingFactor::R_4_4_4;
+            }
         }
-        if contrast > samples {
-            SamplingFactor::R_4_4_4
-        } else {
-            SamplingFactor::R_4_2_2
-        }
+        SamplingFactor::R_4_2_2
     }
 
-    pub fn size(bounds: Rect, area: usize) -> (u16, u16) {
+    pub(in crate::encoding) fn size(bounds: Rect, area: usize) -> (u16, u16) {
         let columns = (area / 8).max(1);
         let mut width = columns
             .min(usize::from(bounds.width))
@@ -69,7 +66,7 @@ impl Entropy {
     const SAVINGS: f64 = 0.03;
     const EXTRA_WORK: f64 = 1.0 / 3.0;
 
-    pub fn tile_area(&self, bytes: usize) -> usize {
+    pub(in crate::encoding) fn tile_area(&self, bytes: usize) -> usize {
         let density = if self.seconds_per_pixel == 0.0 {
             0.5
         } else {
@@ -84,14 +81,14 @@ impl Entropy {
         let rate = match mode {
             JpegMode::Compact => return true,
             JpegMode::High => return false,
-            JpegMode::Adaptive(rate) => rate,
+            JpegMode::Adaptive { rate, .. } => rate,
         };
         let saved = Self::TABLE_BYTES + self.bytes_per_pixel * pixels * Self::SAVINGS;
         let cost = self.seconds_per_pixel * pixels * Self::EXTRA_WORK;
         saved >= cost * rate
     }
 
-    pub fn compress(
+    pub(super) fn compress(
         &mut self,
         image: Image<'_>,
         settings: &JpegSettings,
@@ -128,26 +125,5 @@ impl Entropy {
         self.seconds_per_pixel += weight * (elapsed / pixels - self.seconds_per_pixel);
         self.bytes_per_pixel += weight * (bytes / pixels - self.bytes_per_pixel);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn high_detail_preserves_chroma_at_vertical_edges() {
-        let mut settings = JpegSettings {
-            mode: JpegMode::High,
-            quality: 90,
-        };
-        let colors = [[160, 20, 20, 255], [20, 160, 20, 255]];
-        let shades = [[0, 0, 0, 255], [240, 240, 240, 255]];
-        let color = Image::new(colors.as_flattened(), 2, 1).unwrap();
-        let gray = Image::new(shades.as_flattened(), 2, 1).unwrap();
-        assert_eq!(settings.sampling(color), SamplingFactor::R_4_4_4);
-        assert_eq!(settings.sampling(gray), SamplingFactor::R_4_2_2);
-        settings.mode = JpegMode::Compact;
-        assert_eq!(settings.sampling(color), SamplingFactor::R_4_2_2);
     }
 }

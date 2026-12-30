@@ -3,77 +3,99 @@ use smallvec::SmallVec;
 use std::io::Result;
 
 use super::{Areas, FrameUpdate, Impact, Plan};
-use crate::encoding::{Batch, BatchPlan, Encoded, Fidelity, Image, Surface, VideoRegion};
+use crate::encoding::{Batch, BatchPlan, Encoded, Fidelity, Surface, VideoRegion};
 use crate::encoding::{Effort, History, JpegMode, VideoCost};
-use crate::rect::Rect;
-use crate::server::areas::Merge;
+use crate::frame::{FrameSource, Merge, Rect, Snapshot};
 use crate::server::datagram::Path;
 use crate::server::delivery::SEND_INTERVAL;
 use crate::server::delta::{CopyRect, Delta};
-use crate::server::framebuffer::Snapshot;
-
-#[derive(Clone, Copy)]
-pub(super) struct Region {
-    pub rect: Rect,
-    pub offset: usize,
-}
-
-impl Region {
-    pub(super) fn image(self, pixels: &Snapshot) -> Result<Image<'_>> {
-        if let Some((data, pitch)) = &pixels.shared {
-            return Image::window(data, *pitch, self.rect);
-        }
-        let end = self.offset + self.rect.area() * 4;
-        let data = &pixels.packed[self.offset..end];
-        Image::new(data, self.rect.width, self.rect.height)
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct Part {
-    pub source: Region,
-    pub tile: Rect,
-    pub kind: Surface,
+    pub(super) source: FrameSource,
+    pub(super) tile: Rect,
+    pub(super) kind: Surface,
 }
 
 impl Part {
-    pub fn write(
-        &mut self,
-        image: Image<'_>,
+    pub(super) fn whole(source: FrameSource, kind: Surface) -> Self {
+        let rect = source.rect;
+        Self {
+            source,
+            tile: Rect::new(0, 0, rect.width, rect.height),
+            kind,
+        }
+    }
+
+    fn write(
+        self,
+        pixels: &Snapshot,
         batch: &mut Batch<'_>,
         output: &mut BytesMut,
-    ) -> Result<Encoded> {
+    ) -> Result<Option<(Rect, Fidelity)>> {
         let start = output.len();
         let Some(tile) = batch.fit(self.tile, self.kind, start) else {
-            return Ok(Encoded::Full);
+            return Ok(None);
         };
+        let image = self.source.image(pixels)?;
         FrameUpdate::coordinates(output, tile.translated(self.source.rect));
         let result = batch.encode(image, tile, self.kind, output)?;
-        if matches!(result, Encoded::Written(_)) {
-            self.tile = tile;
-        } else {
-            output.truncate(start);
+        if let Encoded::Written(quality) = result {
+            return Ok(Some((tile, quality)));
         }
-        Ok(result)
+        output.truncate(start);
+        Ok(None)
     }
 }
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Workload {
-    pub flat: usize,
-    pub text: usize,
-    pub photo: usize,
+    pub(super) flat: usize,
+    pub(super) text: usize,
+    pub(super) photo: usize,
 }
 
 impl Workload {
-    pub fn pixels(self) -> usize {
+    pub(super) fn pixels(self) -> usize {
         self.flat + self.text + self.photo
+    }
+
+    pub(super) fn jpeg(self, plan: &Plan, delta: &Delta, cap: usize) -> Option<JpegMode> {
+        if self.photo == 0 {
+            return None;
+        }
+        let area = self.pixels();
+        let room = plan.budget.map_or(cap, |link| link.bytes.min(cap));
+        if plan.native {
+            let exact = self.photo <= area / 8 || self.photo * 3 <= room;
+            return (!exact).then_some(JpegMode::High);
+        }
+        let estimate = self.flat / 24 + self.text / 6;
+        if plan.refresh.is_some() || !delta.cost.fits(area, estimate, cap) {
+            return Some(JpegMode::Compact);
+        }
+        if area * 3 <= room {
+            return Some(JpegMode::High);
+        }
+        let Some(link) = plan.budget else {
+            return Some(JpegMode::Compact);
+        };
+        let rate = link.bytes as f64 / SEND_INTERVAL.as_secs_f64();
+        let available = room.saturating_sub(estimate);
+        let chroma_budget = delta
+            .photos
+            .fits(self.photo, self.photo.div_ceil(2), available);
+        let mode = JpegMode::Adaptive {
+            rate,
+            chroma_budget,
+        };
+        Some(mode)
     }
 
     fn group(&mut self, kind: Surface) -> &mut usize {
         use Surface::*;
         match kind {
-            Flat => &mut self.flat,
+            Flat | Solid(_) => &mut self.flat,
             Photo | Illustration | Gradient => &mut self.photo,
             Text => &mut self.text,
         }
@@ -82,11 +104,11 @@ impl Workload {
 
 #[derive(Default)]
 pub(super) struct Draft {
-    pub copies: SmallVec<[(Region, CopyRect); 2]>,
-    pub videos: SmallVec<[(Region, VideoRegion); 1]>,
-    pub paints: Vec<(Region, Rect, Fidelity)>,
-    pub parts: Vec<Part>,
-    pub remaining: Workload,
+    pub(super) copies: SmallVec<[(FrameSource, CopyRect); 2]>,
+    pub(super) videos: SmallVec<[(FrameSource, VideoRegion); 1]>,
+    paints: Vec<(FrameSource, Rect, Fidelity)>,
+    pub(super) parts: Vec<Part>,
+    pub(super) remaining: Workload,
 }
 
 impl Extend<Part> for Draft {
@@ -98,20 +120,43 @@ impl Extend<Part> for Draft {
 }
 
 impl Draft {
-    pub fn video_cost(&self) -> Option<VideoCost> {
+    pub(super) fn video_cost(&self) -> Option<VideoCost> {
         self.videos
             .iter()
             .map(|(_, region)| region.estimate)
             .reduce(VideoCost::combine)
     }
 
-    pub fn next_tile(&mut self) -> Option<Part> {
-        let part = self.parts.pop()?;
-        *self.remaining.group(part.kind) -= part.tile.area();
-        Some(part)
+    pub(super) fn write_next(
+        &mut self,
+        pixels: &Snapshot,
+        batch: &mut Batch<'_>,
+        output: &mut BytesMut,
+        split: Option<usize>,
+    ) -> Result<bool> {
+        while let Some(&part) = self.parts.last() {
+            let written = part.write(pixels, batch, output)?;
+            let retry = || split.and_then(|room| batch.partition(part.tile, room));
+            let Some(tile) = written.map(|(tile, _)| tile).or_else(retry) else {
+                return Ok(false);
+            };
+            self.parts.pop();
+            if part.tile != tile {
+                let rest = part.tile.without(tile);
+                self.parts.extend(rest.map(|tile| Part { tile, ..part }));
+            }
+            if let Some((_, fidelity)) = written {
+                *self.remaining.group(part.kind) -= tile.area();
+                let target = tile.translated(part.source.rect);
+                self.paints.push((part.source, target, fidelity));
+                return Ok(true);
+            }
+            self.parts.push(Part { tile, ..part });
+        }
+        Ok(false)
     }
 
-    pub fn copy_limit(&self, plan: &Plan, delta: &Delta, refresh: usize) -> usize {
+    pub(super) fn copy_limit(&self, plan: &Plan, delta: &Delta, refresh: usize) -> usize {
         let ceiling = plan.limits(refresh).motion;
         let copies = &self.copies;
         let load = self.remaining;
@@ -132,7 +177,13 @@ impl Draft {
         }
     }
 
-    pub fn batch_plan(&self, plan: &Plan, delta: &mut Delta, limit: usize) -> BatchPlan {
+    pub(super) fn batch(
+        &self,
+        plan: &Plan,
+        delta: &mut Delta,
+        cap: usize,
+        jpeg: Option<JpegMode>,
+    ) -> BatchPlan {
         let copied = !self.copies.is_empty();
         let moving = copied || !self.videos.is_empty();
         let history = if moving || matches!(plan.path, Path::Media(_)) {
@@ -140,44 +191,24 @@ impl Draft {
         } else {
             History::Ordered
         };
-        let Workload { flat, text, photo } = self.remaining;
-        let ui = flat + text;
-        let area = ui + photo;
-        let estimate = flat / 24 + text / 6;
-        let cost = if !copied {
-            &mut delta.cost
-        } else {
-            &mut delta.patches
-        };
-        let room = plan.budget.map_or(limit, |link| link.bytes.min(limit));
-        let compact = plan.refresh.is_some() || !cost.fits(area, estimate, limit);
-        let mixed = photo <= area / 8;
-        let local = plan.native && (mixed || photo * 3 <= room);
-        let jpeg = if moving || local {
-            None
-        } else if plan.native || !compact && area * 3 <= room {
-            Some(JpegMode::High)
-        } else if !compact && let Some(link) = plan.budget {
-            let rate = link.bytes as f64 / SEND_INTERVAL.as_secs_f64();
-            Some(JpegMode::Adaptive(rate))
-        } else {
-            Some(JpegMode::Compact)
-        };
+        let area = self.remaining.pixels();
         let effort = if plan.native {
             Effort::Fastest
+        } else if copied {
+            delta.patches.choose(area, plan.budget, cap)
         } else {
-            cost.choose(area, plan.budget, limit)
+            delta.cost.choose(area, plan.budget, cap)
         };
         BatchPlan {
             history,
-            photo_effort: delta.photos.photo_effort(photo, plan.budget),
+            photo_effort: delta.photos.photo(self.remaining.photo, plan.budget),
             effort,
             jpeg,
-            limit,
+            limit: cap,
         }
     }
 
-    pub fn flatten(&mut self) {
+    pub(super) fn flatten(&mut self) {
         let copied = self
             .copies
             .drain(..)
@@ -216,7 +247,7 @@ impl Draft {
         }
     }
 
-    pub fn describe(&self, impact: &mut Impact) {
+    pub(super) fn describe(&self, impact: &mut Impact) {
         for (_, copy) in &self.copies {
             impact.reads.push(copy.source);
             impact.changed.add(copy.target);
@@ -229,7 +260,28 @@ impl Draft {
         }
     }
 
-    pub fn commit(&mut self, pixels: &Snapshot, delta: &mut Delta) -> Result<Areas> {
+    fn full_image(&self, bounds: Rect) -> Option<FrameSource> {
+        let &(source, ..) = self.paints.first()?;
+        if source.rect != bounds || !self.copies.is_empty() || !self.videos.is_empty() {
+            return None;
+        }
+        let mut area = 0;
+        for &(_, rect, quality) in &self.paints {
+            if quality != Fidelity::Exact {
+                return None;
+            }
+            area += rect.area();
+        }
+        (area == bounds.area()).then_some(source)
+    }
+
+    pub(super) fn commit(&mut self, src: &Snapshot, delta: &mut Delta) -> Result<Areas> {
+        if let Some(source) = self.full_image(delta.bounds)
+            && delta.initialize(source.image(src)?)
+        {
+            self.paints.clear();
+            return Ok(Areas::new());
+        }
         for (_, copy) in self.copies.drain(..) {
             delta.apply_copy(&copy);
         }
@@ -239,7 +291,7 @@ impl Draft {
             .drain(..)
             .map(|(source, region)| (source, region.rect, Fidelity::Video));
         for (source, rect, quality) in video.chain(self.paints.drain(..)) {
-            let image = source.image(pixels)?;
+            let image = source.image(src)?;
             let tile = rect.relative_to(source.rect);
             delta.remember(rect, image.rows(tile), quality);
             if quality == Fidelity::Exact {
@@ -251,7 +303,7 @@ impl Draft {
         Ok(debt)
     }
 
-    pub fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.copies.clear();
         self.videos.clear();
         self.paints.clear();

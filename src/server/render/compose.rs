@@ -1,64 +1,69 @@
 use std::io::Result;
 use std::time::{Duration, Instant};
 
-use super::draft::{Draft, Part, Region};
-use super::{Capture, FrameUpdate, Plan};
+use super::draft::{Draft, Part};
+use super::{FrameUpdate, Plan, Update};
 use crate::encoding::{Encoder, FrameKind, Surface, Video};
-use crate::rect::Rect;
-use crate::server::areas::{Areas, Merge};
+use crate::frame::{Areas, FrameSource, Merge, Rect, Snapshot};
 use crate::server::delta::{Changes, Delta, Scan, Zone};
-use crate::server::framebuffer::Snapshot;
 
-#[derive(Default)]
 pub(super) struct Scene {
-    pub bounds: Rect,
-    pub pixels: Snapshot,
-    pub regions: Vec<Rect>,
-    pub delta: Delta,
-    pub draft: Draft,
-    pub changes: Changes,
+    pub(super) pixels: Snapshot,
+    pub(super) regions: Vec<Rect>,
+    pub(super) delta: Delta,
+    pub(super) draft: Draft,
+    pub(super) changes: Changes,
 }
 
 impl Scene {
+    pub(super) fn new(bounds: Rect) -> Self {
+        Self {
+            pixels: Snapshot::default(),
+            regions: Vec::new(),
+            delta: Delta::new(bounds),
+            draft: Draft::default(),
+            changes: Changes::default(),
+        }
+    }
+
     pub(super) fn compose(
         &mut self,
         encoder: &mut Encoder,
         plan: &Plan,
-        capture: Capture,
+        capture: Update,
     ) -> Result<()> {
-        let updating = matches!(capture, Capture::Update { .. });
+        let sources = FrameSource::regions(&self.regions);
+        if capture == Update::Repair {
+            let repairs = sources.map(|source| Part::whole(source, Surface::Photo));
+            self.draft.extend(repairs);
+            return Ok(());
+        }
+        let updating = matches!(capture, Update::Incremental { .. });
         let copies = updating && encoder.copy_rect && encoder.independent();
         let search = Duration::from_millis(20);
         let deadline = copies.then(|| Instant::now() + search);
         let limit = encoder.tile_limit();
         let active = match capture {
-            Capture::Update { active, .. } => active,
+            Update::Incremental { active, .. } => active,
             _ => None,
         };
-        let mut offset = 0;
-        for &rect in &self.regions {
-            let source = Region { rect, offset };
-            offset += rect.area() * 4;
+        for source in sources {
+            let rect = source.rect;
             let image = source.image(&self.pixels)?;
-            if capture == Capture::Repair {
-                let tile = Rect::new(0, 0, rect.width, rect.height);
-                let part = Part {
-                    source,
-                    tile,
-                    kind: Surface::Photo,
-                };
-                self.draft.extend([part]);
+            if let Some(kind) = encoder.uniform(image) {
+                self.draft.extend([Part::whole(source, kind)]);
                 continue;
             }
-            if plan.refresh.and_then(|r| r.intersect(rect)) == Some(rect) {
+            let scan = match plan.refresh {
+                Some(area) if area.intersect(rect) == Some(rect) => None,
+                _ => Scan::new(&self.delta, rect, image),
+            };
+            let Some(scan) = scan else {
                 let zones = encoder.layout(image, plan.native);
-                let parts = zones
-                    .iter()
-                    .map(|&(tile, kind)| Part { source, tile, kind });
-                self.draft.extend(parts);
+                let part = |&(tile, kind)| Part { source, tile, kind };
+                self.draft.extend(zones.iter().map(part));
                 continue;
-            }
-            let scan = Scan::new(&self.delta, rect, image);
+            };
             let video = encoder.video.as_ref().filter(|_| plan.refresh.is_none());
             let layer = Layer {
                 source,
@@ -67,7 +72,7 @@ impl Scene {
                 video: video.map(|codec| (codec, limit)),
                 deadline,
             };
-            let candidate = copies && rect.area() >= self.bounds.area() / 4;
+            let candidate = copies && rect.area() >= self.delta.bounds.area() / 4;
             if candidate && layer.shifted(plan, &mut self.changes, &mut self.draft) {
                 continue;
             }
@@ -79,7 +84,7 @@ impl Scene {
         Ok(())
     }
 
-    pub fn commit(&mut self, plan: &Plan, encoder: &Encoder) -> Result<()> {
+    pub(super) fn commit(&mut self, plan: &Plan, encoder: &Encoder) -> Result<()> {
         let debt = self.draft.commit(&self.pixels, &mut self.delta)?;
         if debt.is_empty() {
             return Ok(());
@@ -100,7 +105,7 @@ impl Scene {
 }
 
 struct Layer<'a> {
-    source: Region,
+    source: FrameSource,
     scan: Scan<'a>,
     active: Option<Rect>,
     deadline: Option<Instant>,
@@ -125,14 +130,13 @@ impl Layer<'_> {
         {
             return false;
         }
-        let tile = Rect::new(0, 0, rect.width, rect.height);
-        let part = Part {
+        draft.copies.push((source, copy));
+        let parts = patches.iter().map(|&tile| Part {
             source,
             tile,
             kind: Surface::Text,
-        };
-        draft.copies.push((source, copy));
-        draft.extend(patches.iter().map(|&tile| Part { tile, ..part }));
+        });
+        draft.extend(parts);
         true
     }
 

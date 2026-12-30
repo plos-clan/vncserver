@@ -1,8 +1,8 @@
 use bytes::{Buf, BufMut, BytesMut};
 use std::io::{self, ErrorKind};
 
-use super::image::Region;
-use super::{Encoded, Fidelity, Rgba, Still};
+use super::{Encoded, Fidelity, Still};
+use crate::frame::{ImageRegion, Rgba};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -13,7 +13,7 @@ pub(super) enum Width {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PixelFormat {
+pub(crate) struct PixelFormat {
     pub(super) width: Width,
     depth: u8,
     big_endian: bool,
@@ -28,7 +28,7 @@ impl Default for PixelFormat {
 }
 
 impl PixelFormat {
-    pub const RGBA32: Self = Self {
+    pub(crate) const RGBA32: Self = Self {
         width: Width::DoubleWord,
         depth: 24,
         big_endian: false,
@@ -36,7 +36,7 @@ impl PixelFormat {
         shifts: [0, 8, 16],
     };
 
-    pub fn from_bytes(buf: &mut impl Buf) -> io::Result<Self> {
+    pub(crate) fn from_bytes(buf: &mut impl Buf) -> io::Result<Self> {
         let invalid = || io::Error::new(ErrorKind::InvalidData, "invalid pixel format");
         if buf.remaining() < 16 {
             return Err(ErrorKind::UnexpectedEof.into());
@@ -84,7 +84,7 @@ impl PixelFormat {
         })
     }
 
-    pub fn write_to(&self, buf: &mut BytesMut) {
+    pub(crate) fn write_to(&self, buf: &mut BytesMut) {
         buf.put_u8(self.width as u8);
         buf.put_u8(self.depth);
         buf.put_u8(u8::from(self.big_endian));
@@ -131,6 +131,24 @@ impl PixelFormat {
         }
     }
 
+    pub(super) fn fill(&self, color: Rgba, output: &mut BytesMut) {
+        output.put_u8(0x80);
+        self.write_tight(&[color], output);
+    }
+
+    pub(super) fn write_tight(&self, pixels: &[Rgba], output: &mut BytesMut) {
+        if !self.tight_rgb() {
+            self.translate(pixels, output);
+            return;
+        }
+        let start = output.len();
+        output.resize(start + pixels.len() * 3, 0);
+        let target = output[start..].as_chunks_mut::<3>().0;
+        for (source, target) in pixels.iter().zip(target) {
+            target.copy_from_slice(&source[..3]);
+        }
+    }
+
     pub(super) fn translate(&self, pixels: &[Rgba], output: &mut BytesMut) {
         if *self == Self::RGBA32 {
             let start = output.len();
@@ -171,7 +189,7 @@ impl PixelFormat {
 
     pub(super) fn raw(
         self,
-        region: Region<'_>,
+        region: ImageRegion<'_>,
         remaining: usize,
         output: &mut BytesMut,
     ) -> Encoded {

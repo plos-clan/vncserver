@@ -103,7 +103,7 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    pub fn reset(&mut self) -> Result<()> {
+    pub(super) fn reset(&mut self) -> Result<()> {
         if let Some(z) = &mut self.deflate {
             z.reset();
         }
@@ -116,7 +116,7 @@ impl Stream {
         Ok(())
     }
 
-    pub fn write(
+    pub(super) fn write(
         &mut self,
         compression: Compression,
         input: &[u8],
@@ -164,7 +164,12 @@ impl Stream {
 pub(crate) struct ZstdFrame(Option<CCtx<'static>>);
 
 impl ZstdFrame {
-    pub fn write(&mut self, src: &[u8], level: Level, dst: &mut BytesMut) -> Result<()> {
+    pub(crate) fn write(
+        &mut self,
+        source: &[u8],
+        level: Level,
+        output: &mut BytesMut,
+    ) -> Result<()> {
         let codec = match &mut self.0 {
             Some(codec) => codec,
             None => {
@@ -172,12 +177,12 @@ impl ZstdFrame {
                 self.0.insert(context)
             }
         };
-        let start = dst.len();
-        dst.resize(start + zstd_safe::compress_bound(src.len()), 0);
+        let start = output.len();
+        output.resize(start + zstd_safe::compress_bound(source.len()), 0);
         let size = codec
-            .compress(&mut dst[start..], src, level as i32)
+            .compress(&mut output[start..], source, level as i32)
             .map_err(Zstd::error)?;
-        dst.truncate(start + size);
+        output.truncate(start + size);
         Ok(())
     }
 }

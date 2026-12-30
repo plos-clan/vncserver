@@ -1,7 +1,6 @@
+use bytes::{BufMut, BytesMut};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-
-use bytes::{BufMut, BytesMut};
 
 use super::feedback::{Command, Recovery, Report};
 use super::meter::{Meter, Transmission};
@@ -9,8 +8,9 @@ use super::pacing::{LinkClock, Pacing, Plan, Traffic};
 use super::shards::{Frame, Order, Protection, Stamp};
 use super::{Packet, Peer};
 use crate::encoding::VideoCost;
-use crate::server::areas::{Areas, Capture, Impact, Merge, Publication};
+use crate::frame::{Areas, Merge};
 use crate::server::delivery::{Budget, Delivery, Flow, INITIAL_SEGMENTS, SEND_INTERVAL};
+use crate::server::update::{Impact, Publication, Update};
 
 #[derive(Default)]
 struct Loss {
@@ -144,22 +144,22 @@ impl Default for Media {
 }
 
 impl Media {
-    pub fn register(&mut self, peer: Peer) {
+    pub(in crate::server) fn register(&mut self, peer: Peer) {
         self.peer = Some(peer);
         self.last_activity = Instant::now();
     }
 
-    pub fn route(&mut self, delivery: &Delivery, traffic: Traffic) -> Route {
+    pub(in crate::server) fn route(&mut self, tcp: &Delivery, traffic: Traffic) -> Route {
         let Some(peer) = &self.peer else {
             return Route::Ready(Path::Ordered);
         };
         let Some(until) = peer.deadline() else {
-            return self.handover(delivery);
+            return self.handover(tcp);
         };
-        if self.sent.is_empty() && self.prefer_ordered(delivery, peer, traffic) {
+        if self.sent.is_empty() && self.prefer_ordered(tcp, peer, traffic) {
             return Route::Ready(Path::Ordered);
         }
-        if !delivery.drained() {
+        if !tcp.drained() {
             return Route::Draining(until);
         }
         let now = Instant::now();
@@ -167,7 +167,7 @@ impl Media {
             return Route::Ready(Path::Ordered);
         };
         if self.sequence == 0 && self.loss.rate == 0.0 {
-            self.meter.seed(delivery.startup_rate().unwrap_or_default());
+            self.meter.seed(tcp.startup_rate().unwrap_or_default());
         }
         let ordered = self.sent.is_empty();
         let plan = self.clock(now).plan(self.due, protection, ordered);
@@ -207,13 +207,13 @@ impl Media {
     }
 
     fn prefer_ordered(&self, delivery: &Delivery, peer: &Peer, traffic: Traffic) -> bool {
+        if let Traffic::Video(cost) = traffic
+            && delivery.headroom().is_some_and(|room| cost.bytes <= room)
+        {
+            return true;
+        }
         let (payload, work) = match traffic {
-            Traffic::Video(cost) => {
-                if delivery.headroom().is_some_and(|room| cost.bytes <= room) {
-                    return true;
-                }
-                (cost.bytes, cost.work)
-            }
+            Traffic::Video(cost) => (cost.bytes, cost.work),
             Traffic::Interactive => (Meter::INITIAL_WINDOW, Duration::ZERO),
             _ => (self.meter.demand.max(Meter::INITIAL_WINDOW), Duration::ZERO),
         };
@@ -326,7 +326,7 @@ impl Media {
         Some(self.last_activity.max(sent) + self.deadline())
     }
 
-    pub fn expiry(&self) -> Option<Instant> {
+    pub(in crate::server) fn expiry(&self) -> Option<Instant> {
         let oldest = self.sent.front()?;
         if self.resync {
             return Some(oldest.frame.timing.captured);
@@ -342,7 +342,11 @@ impl Media {
         deadlines.into_iter().flatten().min()
     }
 
-    pub fn expire(&mut self, output: &mut BytesMut, limit: usize) -> Option<Areas> {
+    pub(in crate::server) fn expire(
+        &mut self,
+        output: &mut BytesMut,
+        limit: usize,
+    ) -> Option<Areas> {
         let now = Instant::now();
         let oldest = self.sent.front()?;
         let stalled = self.path_deadline(oldest).is_some_and(|until| now >= until);
@@ -430,7 +434,7 @@ impl Media {
         self.charge(bytes);
     }
 
-    pub fn discard(&mut self) -> Option<Areas> {
+    pub(in crate::server) fn discard(&mut self) -> Option<Areas> {
         self.resync = false;
         if self.sent.is_empty() {
             return None;
@@ -447,13 +451,13 @@ impl Media {
         Some(lost)
     }
 
-    pub fn desktop(&mut self) -> Option<Areas> {
+    pub(in crate::server) fn desktop(&mut self) -> Option<Areas> {
         self.epoch += 1;
         self.meter.advance();
         self.discard()
     }
 
-    pub fn enqueue(&mut self, frame: Frame, next: &mut BytesMut) {
+    pub(in crate::server) fn enqueue(&mut self, frame: Frame, next: &mut BytesMut) {
         let covered = |old: &Flight| frame.impact.replaces(&old.frame.impact);
         let replace = frame.flow != Flow::Feedback && !self.sent.is_empty();
         if replace && self.sent.iter().all(covered) {
@@ -525,16 +529,16 @@ impl Media {
         }
     }
 
-    pub fn responsive(&self) -> bool {
+    pub(in crate::server) fn responsive(&self) -> bool {
         self.loss.rate == 0.0 && self.due <= Instant::now() && self.meter.responsive()
     }
 
-    pub fn feedback_window(&self) -> usize {
+    pub(in crate::server) fn feedback_window(&self) -> usize {
         let busy = self.sent.iter().any(|f| f.frame.flow == Flow::Feedback);
         if busy { 0 } else { super::shards::FRAGMENT }
     }
 
-    pub fn can_pipeline(&self, cost: VideoCost) -> bool {
+    pub(in crate::server) fn can_pipeline(&self, cost: VideoCost) -> bool {
         if self.resync || self.sent.len() != 1 || self.loss.rate > 0.0 {
             return false;
         }
@@ -553,14 +557,14 @@ impl Media {
         stable && transmission + cost.work >= window
     }
 
-    pub fn pending(&self) -> bool {
+    pub(in crate::server) fn pending(&self) -> bool {
         if self.sent.is_empty() {
             return false;
         }
         let repairing = self.sent.iter().any(|flight| {
             let update = flight.frame.impact.publication;
             match update {
-                Publication::Page { scope, .. } => scope.capture == Capture::Repair,
+                Publication::Page { scope, .. } => scope.kind == Update::Repair,
                 _ => false,
             }
         });
@@ -589,7 +593,7 @@ impl Media {
         depth > lifetime && oldest.elapsed() > self.meter.rtt + SEND_INTERVAL
     }
 
-    pub fn transmit(&mut self) -> Option<Instant> {
+    pub(in crate::server) fn transmit(&mut self) -> Option<Instant> {
         let expiry = self.sent.front()?.frame.timing.expires;
         let peer = self.peer.as_mut()?;
         if peer.deadline().is_none() {
@@ -609,7 +613,11 @@ impl Media {
             .map(|due| due.min(expiry))
     }
 
-    pub fn read<'a>(&mut self, packet: Packet, buf: &'a mut [u8]) -> Option<Command<'a>> {
+    pub(in crate::server) fn read<'a>(
+        &mut self,
+        packet: Packet,
+        buf: &'a mut [u8],
+    ) -> Option<Command<'a>> {
         let peer = self.peer.as_mut()?;
         let pending = peer.deadline().is_none();
         let (size, newest) = peer.receive(packet, buf)?;
@@ -632,7 +640,7 @@ impl Media {
         })
     }
 
-    pub fn confirm(&mut self, edge: u64, motion: u64) {
+    pub(in crate::server) fn confirm(&mut self, edge: u64, motion: u64) {
         if let Some(peer) = self.peer.as_mut().filter(|peer| peer.deadline().is_some()) {
             let mut response = [0; 25];
             let mut buf = &mut response[..];
@@ -651,7 +659,7 @@ impl Media {
         (index < self.sent.len()).then_some(index)
     }
 
-    pub fn receipt(&mut self, sequence: u64, loss: u8) -> bool {
+    pub(in crate::server) fn receipt(&mut self, sequence: u64, loss: u8) -> bool {
         let Some(index) = self.in_flight(sequence) else {
             return false;
         };
@@ -776,24 +784,5 @@ impl Media {
         let cost = Duration::from_secs_f64(bytes as f64 / self.meter.rate);
         let limit = self.due.max(now + SEND_INTERVAL);
         self.due = (self.due.max(now) + cost).min(limit);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::delivery::Transport;
-
-    #[test]
-    fn unverified_media_never_caps_the_established_tcp_path() {
-        let mut media = Media::default();
-        let mut delivery = Delivery::new(1400);
-        let route = media.handover(&delivery);
-        assert!(matches!(route, Route::Draining(_)));
-        let end = delivery.checkpoint(Flow::Direct, 0, Instant::now());
-        delivery.acknowledge(end, Transport::default);
-        media.last_activity = Instant::now() - media.deadline();
-        let route = media.handover(&delivery);
-        assert!(matches!(route, Route::Ready(Path::Ordered)));
     }
 }

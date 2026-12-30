@@ -1,10 +1,10 @@
 use bytes::{BufMut, BytesMut};
-use std::io;
+use std::io::{self, Result};
 
 use super::compression::{Compression, Stream};
 use super::format::{PixelFormat, Width};
-use super::image::Region;
 use super::palette::IndexedPalette;
+use crate::frame::ImageRegion;
 
 const TILE: u16 = 64;
 
@@ -147,25 +147,30 @@ pub(super) struct ZrleEncoder {
 }
 
 impl ZrleEncoder {
-    pub fn prepare(&mut self, src: Region<'_>, fmt: PixelFormat, room: usize) -> bool {
-        let Some(limit) = room.checked_sub(64) else {
+    pub(super) fn prepare(
+        &mut self,
+        source: ImageRegion<'_>,
+        format: PixelFormat,
+        budget: usize,
+    ) -> bool {
+        let Some(limit) = budget.checked_sub(64) else {
             return false;
         };
         let limit = limit - (limit + 1) / 9;
         self.bytes.clear();
-        match fmt.width {
-            Width::Byte => self.pack::<1>(src, fmt, 0, limit),
-            Width::Word => self.pack::<2>(src, fmt, 0, limit),
-            Width::DoubleWord => match fmt.compact_offset() {
-                Some(offset) => self.pack::<3>(src, fmt, offset, limit),
-                None => self.pack::<4>(src, fmt, 0, limit),
+        match format.width {
+            Width::Byte => self.pack::<1>(source, format, 0, limit),
+            Width::Word => self.pack::<2>(source, format, 0, limit),
+            Width::DoubleWord => match format.compact_offset() {
+                Some(offset) => self.pack::<3>(source, format, offset, limit),
+                None => self.pack::<4>(source, format, 0, limit),
             },
         }
     }
 
     fn pack<const N: usize>(
         &mut self,
-        source: Region<'_>,
+        source: ImageRegion<'_>,
         format: PixelFormat,
         offset: usize,
         limit: usize,
@@ -190,12 +195,12 @@ impl ZrleEncoder {
         true
     }
 
-    pub fn write(&mut self, mode: Compression, output: &mut BytesMut) -> io::Result<()> {
-        let header = output.len();
-        output.put_u32(0);
-        self.stream.write(mode, &self.bytes, output)?;
-        let length = u32::try_from(output.len() - header - 4).map_err(io::Error::other)?;
-        output[header..header + 4].copy_from_slice(&length.to_be_bytes());
+    pub(super) fn write(&mut self, mode: Compression, dst: &mut BytesMut) -> Result<()> {
+        let header = dst.len();
+        dst.put_u32(0);
+        self.stream.write(mode, &self.bytes, dst)?;
+        let length = u32::try_from(dst.len() - header - 4).map_err(io::Error::other)?;
+        dst[header..header + 4].copy_from_slice(&length.to_be_bytes());
         Ok(())
     }
 }

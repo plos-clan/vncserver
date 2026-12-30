@@ -1,14 +1,13 @@
 use super::ReferencePixel;
-use crate::rect::Rect;
-use crate::server::areas::Columns;
+use crate::frame::{Columns, Rect};
 
 pub(super) const ANCHOR: usize = 8;
 const GRID: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::server) struct CopyRect {
-    pub source: Rect,
-    pub target: Rect,
+    pub(in crate::server) source: Rect,
+    pub(in crate::server) target: Rect,
 }
 
 #[derive(Default)]
@@ -72,11 +71,11 @@ impl Anchor {
 }
 
 pub(super) struct ScrollSearch<'a> {
-    pub region: Rect,
-    pub current: &'a [[u8; 4]],
-    pub pitch: usize,
-    pub reference: &'a [ReferencePixel],
-    pub stride: usize,
+    pub(super) region: Rect,
+    pub(super) current: &'a [[u8; 4]],
+    pub(super) pitch: usize,
+    pub(super) reference: &'a [ReferencePixel],
+    pub(super) stride: usize,
 }
 
 impl ScrollSearch<'_> {
@@ -212,7 +211,7 @@ impl ScrollSearch<'_> {
         })
     }
 
-    pub fn exact(&self, copy: CopyRect) -> Option<CopyRect> {
+    pub(super) fn exact(&self, copy: CopyRect) -> Option<CopyRect> {
         let source = copy.source.relative_to(self.region);
         let target = copy.target.relative_to(self.region);
         let from = usize::from(source.y) * self.stride + usize::from(source.x);
@@ -229,7 +228,7 @@ impl ScrollSearch<'_> {
         Some(copy)
     }
 
-    pub fn find(&self, copy: CopyRect) -> Option<(CopyRect, Columns)> {
+    pub(super) fn find(&self, copy: CopyRect) -> Option<(CopyRect, Columns)> {
         let source = copy.source.relative_to(self.region);
         let target = copy.target.relative_to(self.region);
         let sx = usize::from(source.x);

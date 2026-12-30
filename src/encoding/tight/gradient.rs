@@ -1,6 +1,6 @@
 use bytes::BytesMut;
 
-use crate::encoding::{Image, Rgba};
+use crate::frame::{Image, Rgba};
 
 pub(super) struct Gradient<'a> {
     pixels: &'a [Rgba],
@@ -8,14 +8,14 @@ pub(super) struct Gradient<'a> {
 }
 
 impl<'a> Gradient<'a> {
-    pub fn new(image: Image<'a>) -> Self {
+    pub(super) fn new(image: Image<'a>) -> Self {
         Self {
             pixels: image.pixels,
             width: usize::from(image.width),
         }
     }
 
-    pub fn write(&self, output: &mut BytesMut) {
+    pub(super) fn write(&self, output: &mut BytesMut) {
         output.clear();
         output.resize(self.pixels.len() * 3, 0);
         let stride = self.width * 3;

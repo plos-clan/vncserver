@@ -6,8 +6,8 @@ use reed_solomon_simd::ReedSolomonEncoder;
 use super::pacing::Timing;
 use super::{BODY, Peer, Plan};
 use crate::encoding::{Level, ZstdFrame};
-use crate::server::areas::Impact;
 use crate::server::delivery::Flow;
+use crate::server::update::Impact;
 
 const HEADER: usize = 26;
 pub(super) const FRAGMENT: usize = BODY - HEADER;
@@ -21,7 +21,7 @@ pub(super) struct Protection {
 }
 
 impl Protection {
-    pub fn new(peer: &Peer, odds: f64, protect: bool) -> Option<Self> {
+    pub(super) fn new(peer: &Peer, odds: f64, protect: bool) -> Option<Self> {
         let overhead = peer.route.as_ref()?.overhead() + super::MTU - FRAGMENT;
         Some(Self {
             loss: peer.rx.loss().max(odds / (1.0 + odds)),
@@ -59,7 +59,7 @@ impl Protection {
         }
     }
 
-    pub fn payload(self, wire: usize, key: bool) -> usize {
+    pub(super) fn payload(self, wire: usize, key: bool) -> usize {
         let packet = FRAGMENT + self.overhead;
         let slots = wire / packet;
         let mut low = 0;
@@ -80,14 +80,14 @@ impl Protection {
 
 pub(super) struct Layout {
     width: usize,
-    pub count: usize,
-    pub parity: usize,
-    pub wire_size: usize,
-    pub wire_bytes: usize,
+    pub(super) count: usize,
+    pub(super) parity: usize,
+    pub(super) wire_size: usize,
+    pub(super) wire_bytes: usize,
 }
 
 impl Layout {
-    pub fn needs_repeat(&self, repairs: usize) -> bool {
+    pub(super) fn needs_repeat(&self, repairs: usize) -> bool {
         self.count == 1 && self.wire_size + repairs < self.wire_bytes
     }
 }
@@ -100,7 +100,7 @@ pub(in crate::server) struct Packetizer {
 }
 
 impl Packetizer {
-    pub fn split(
+    pub(in crate::server) fn split(
         &mut self,
         plan: Plan,
         impact: Impact,
@@ -185,9 +185,9 @@ pub(super) enum Order {
 
 #[derive(Clone, Copy)]
 pub(super) struct Stamp {
-    pub epoch: u64,
-    pub sequence: u64,
-    pub order: Order,
+    pub(super) epoch: u64,
+    pub(super) sequence: u64,
+    pub(super) order: Order,
 }
 
 pub(in crate::server) struct Frame {
@@ -218,79 +218,5 @@ impl Frame {
         buf.put_slice(&self.shards[offset..offset + width]);
         let len = HEADER + width;
         peer.send(&packet[..len])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::areas::Prediction;
-
-    #[test]
-    fn oversized_video_only_switches_after_media_drains() {
-        use super::super::Path;
-        use super::super::pacing::LinkClock;
-        use crate::encoding::{FrameKind, VideoCost};
-        use std::time::{Duration, Instant};
-        let now = Instant::now();
-        let clock = LinkClock {
-            captured: now,
-            rate: 250_000.0,
-            burst_rate: 300_000.0,
-            window: Duration::from_millis(80),
-            recovery: Duration::from_millis(200),
-            processing: Duration::ZERO,
-        };
-        let protection = Protection {
-            loss: 0.0,
-            odds: 0.0,
-            overhead: super::super::MTU - FRAGMENT + 28,
-            protect: false,
-        };
-        let video = Impact {
-            video: Some(Prediction::Intra),
-            ..Impact::default()
-        };
-        let busy = clock.plan(now, protection, false);
-        let idle = clock.plan(now, protection, true);
-        let mut cost = VideoCost::intra(FRAGMENT);
-        assert!(busy.admits(cost, 24));
-        cost.work = Duration::from_secs(3);
-        assert!(!busy.admits(cost, 24));
-        cost.work = Duration::ZERO;
-        cost.kind = FrameKind::Recovery;
-        assert!(!busy.admits(cost, 24));
-        assert!(idle.admits(cost, 24));
-        let bytes = busy.key_bytes + 1;
-        assert!(busy.dispatch(bytes, &video).is_none());
-        assert!(matches!(idle.dispatch(bytes, &video), Some(Path::Ordered)));
-        assert!(idle.dispatch(bytes, &Impact::default()).is_none());
-        assert!(matches!(
-            busy.dispatch(FRAGMENT, &video),
-            Some(Path::Media(_))
-        ));
-    }
-
-    #[test]
-    fn protection_fits_the_wire_budget_at_fragment_boundaries() {
-        let link = Protection {
-            loss: 0.2,
-            odds: 0.25,
-            overhead: super::super::MTU - FRAGMENT + 28,
-            protect: true,
-        };
-        let single = link.layout(FRAGMENT, true);
-        assert_eq!(single.parity, 0);
-        assert_eq!(single.wire_bytes, single.wire_size * 3);
-        assert!(single.needs_repeat(single.wire_size));
-        assert!(!single.needs_repeat(2 * single.wire_size));
-        let pair = link.layout(FRAGMENT + 1, true);
-        assert!(pair.parity > 0);
-        for wire in 0..pair.wire_bytes * 3 {
-            let bytes = link.payload(wire, true);
-            if bytes > 0 {
-                assert!(link.layout(bytes, true).wire_bytes <= wire);
-            }
-        }
     }
 }

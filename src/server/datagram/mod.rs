@@ -43,7 +43,7 @@ pub(super) struct Hub {
 }
 
 impl Hub {
-    pub async fn bind(address: SocketAddr) -> io::Result<Arc<Self>> {
+    pub(super) async fn bind(address: SocketAddr) -> io::Result<Arc<Self>> {
         let socket = UdpSocket::bind(address).await?;
         Ok(Arc::new(Self {
             socket,
@@ -51,7 +51,7 @@ impl Hub {
         }))
     }
 
-    pub async fn run(&self) {
+    pub(super) async fn run(&self) {
         let mut buf = BytesMut::new();
         loop {
             buf.clear();
@@ -78,7 +78,7 @@ impl Hub {
         }
     }
 
-    pub fn offer() -> io::Result<(HandshakeState, [u8; OFFER_BYTES])> {
+    pub(super) fn offer() -> io::Result<(HandshakeState, [u8; OFFER_BYTES])> {
         let params = NOISE.parse().map_err(io::Error::other)?;
         let mut state = Builder::new(params)
             .build_initiator()
@@ -91,7 +91,7 @@ impl Hub {
         Ok((state, request))
     }
 
-    pub fn register(
+    pub(super) fn register(
         self: &Arc<Self>,
         mut state: HandshakeState,
         answer: &[u8],

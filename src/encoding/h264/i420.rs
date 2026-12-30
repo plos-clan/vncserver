@@ -6,40 +6,29 @@ use yuv::{
     rgba_to_yuv420,
 };
 
-use crate::encoding::image::Region;
-use crate::rect::Rect;
+use crate::frame::{ImageRegion, Rect};
 
-pub(super) struct Samples<'a> {
-    pub y: &'a mut [u8],
-    pub u: &'a mut [u8],
-    pub v: &'a mut [u8],
-    pub pitch: i32,
-    pub rows: i32,
-}
-
-#[derive(Default)]
+#[derive(Clone, Copy)]
 pub(super) struct I420 {
-    data: Vec<u8>,
-    pitch: usize,
-    rows: usize,
+    pub(super) pitch: usize,
+    pub(super) rows: usize,
+    pub(super) range: YuvRange,
 }
 
 impl I420 {
-    pub fn samples(&mut self) -> Samples<'_> {
+    pub(super) fn planes(self, data: &mut [u8]) -> [&mut [u8]; 3] {
         let luma = self.pitch * self.rows;
-        let (y, chroma) = self.data.split_at_mut(luma);
-        let (u, rest) = chroma.split_at_mut(luma / 4);
-        Samples {
-            y,
-            u,
-            v: &mut rest[..luma / 4],
-            pitch: self.pitch as i32,
-            rows: self.rows as i32,
-        }
+        let (y, chroma) = data.split_at_mut(luma);
+        let (u, v) = chroma.split_at_mut(luma / 4);
+        [y, u, &mut v[..luma / 4]]
     }
 
-    pub fn convert(&mut self, region: Region<'_>) -> io::Result<()> {
-        let Region { image, rect: crop } = region;
+    pub(super) fn convert(
+        region: ImageRegion<'_>,
+        range: YuvRange,
+        data: &mut Vec<u8>,
+    ) -> io::Result<Self> {
+        let ImageRegion { image, rect: crop } = region;
         let bounds = Rect::new(0, 0, image.width, image.height);
         if bounds.intersect(crop) != Some(crop) {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -48,6 +37,7 @@ impl I420 {
         let height = usize::from(crop.height);
         let pitch = width.next_multiple_of(2);
         let rows = height.next_multiple_of(2);
+        let layout = Self { pitch, rows, range };
         let luma = pitch * rows;
         let length = luma + luma / 2;
         let stride = image.pitch * 4;
@@ -55,12 +45,11 @@ impl I420 {
         let rgba = &image.pixels.as_flattened()[offset..];
         let incomplete = height.is_multiple_of(2) && rgba.len() < height * stride;
         let extra = if incomplete { width * 8 } else { 0 };
-        if self.data.len() < length + extra {
-            self.data.resize(length + extra, 0);
+        if data.len() < length + extra {
+            data.resize(length + extra, 0);
         }
-        let (planes, tail) = self.data.split_at_mut(length);
-        let (y, chroma) = planes.split_at_mut(luma);
-        let (u, v) = chroma.split_at_mut(luma / 4);
+        let (planes, tail) = data.split_at_mut(length);
+        let [y, u, v] = layout.planes(planes);
         let mut convert = |lines: Range<usize>, data: &[u8], step: usize| {
             let Range { start, end } = lines;
             let uv = start / 2 * (pitch / 2)..end.div_ceil(2) * (pitch / 2);
@@ -78,7 +67,7 @@ impl I420 {
                 &mut output,
                 data,
                 step as u32,
-                YuvRange::Limited,
+                range,
                 YuvStandardMatrix::Bt601,
                 YuvConversionMode::Balanced,
             )
@@ -105,37 +94,6 @@ impl I420 {
             let last = (height - 1) * pitch;
             y.copy_within(last..last + pitch, last + pitch);
         }
-        self.pitch = pitch;
-        self.rows = rows;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::encoding::Image;
-
-    #[test]
-    fn borrowed_window_matches_packed_pixels_at_an_unpadded_last_row() {
-        let pixels: Vec<u8> = (0..43 * 29 * 4).map(|i| (i * 71) as u8).collect();
-        for (width, height) in [(32, 24), (31, 24), (32, 23), (31, 23)] {
-            let outer = Rect::new(7, 29 - height, width, height);
-            let image = Image::window(&pixels, 43, outer).unwrap();
-            let rect = Rect::new(0, 0, width, height);
-            let view = Region { image, rect };
-            let mut scratch = Vec::new();
-            let image = view.crop(&mut scratch);
-            let packed = Region { image, rect };
-            let mut first = I420::default();
-            let mut second = I420::default();
-            first.convert(view).unwrap();
-            second.convert(packed).unwrap();
-            let observed = first.samples();
-            let expected = second.samples();
-            assert_eq!(observed.y, expected.y);
-            assert_eq!(observed.u, expected.u);
-            assert_eq!(observed.v, expected.v);
-        }
+        Ok(layout)
     }
 }

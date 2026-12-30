@@ -1,22 +1,23 @@
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use snow::HandshakeState;
 use std::io;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::ReadHalf;
-use tokio::sync::{broadcast::Receiver, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use super::audit::Audit;
 use super::damage::Interaction;
 use super::datagram::{BODY, Command, Hub, Packet};
 use super::delivery::{Delivery, Transport};
+use super::desktop::{SharedSurface, Subscription};
 use super::protocol::{ClientMessage, DisplayCommand, PROTOCOL_VERSION, ServerReply};
 use super::render::{Renderer, Scheduler};
-use super::updates::Updates;
-use super::vnc::{ServerEvent, Shared};
+use super::sender::UpdateSender;
+use super::vnc::{PointerEvent, ServerEvent, Shared};
 use crate::encoding::PixelFormat;
-use crate::rect::Rect;
+use crate::frame::Rect;
 
 pub(super) struct Client {
     shared: Arc<Shared>,
@@ -27,7 +28,7 @@ pub(super) struct Client {
 }
 
 impl Client {
-    pub fn register(
+    pub(super) fn register(
         shared: Arc<Shared>,
         id: usize,
         hub: Option<Arc<Hub>>,
@@ -45,7 +46,7 @@ impl Client {
         (client, closed)
     }
 
-    pub async fn run(mut self, mut stream: TcpStream, clipboard: Receiver<Bytes>) {
+    pub(super) async fn run(mut self, mut stream: TcpStream) {
         let mut buffer = BytesMut::new();
         let init = self.handshake(&mut stream, &mut buffer).await;
         let (scheduler, renderer) = match init {
@@ -56,7 +57,8 @@ impl Client {
             }
         };
         let (reader, writer) = stream.split();
-        let (updates, replies) = Updates::new(writer, scheduler.clone(), clipboard);
+        let clipboard = self.shared.clipboard.subscribe();
+        let (updates, replies) = UpdateSender::new(writer, scheduler.clone(), clipboard);
         let mut input = Input {
             reader,
             client: &self,
@@ -86,29 +88,50 @@ impl Client {
         let shared = stream.read_u8().await?;
         self.audit.phase = "server_init";
         let desktop = &self.shared;
-        let (bounds, damage) = desktop.framebuffer.subscribe().await;
+        let source = &desktop.surface;
+        let (bounds, subscription) = Self::subscribe(stream, source, buffer).await?;
+        let queued = buffer.len();
         let name_len = u32::try_from(desktop.name.len())
             .map_err(|_| io::Error::other("desktop name too long"))?;
-        buffer.reserve(4096.max(24 + desktop.name.len()));
+        buffer.reserve(24 + desktop.name.len());
         buffer.put_u16(bounds.width);
         buffer.put_u16(bounds.height);
         PixelFormat::RGBA32.write_to(buffer);
         buffer.put_u32(name_len);
         buffer.extend_from_slice(desktop.name.as_bytes());
-        stream.write_all(buffer).await?;
-        buffer.clear();
+        stream.write_all(&buffer[queued..]).await?;
+        buffer.truncate(queued);
 
         let socket = socket2::SockRef::from(&*stream);
         let segment = (socket.tcp_mss()? as usize).max(1);
         let delivery = Delivery::new(segment);
-        let scheduler = Scheduler::new(
-            desktop.framebuffer.clone(),
-            desktop.workers.clone(),
-            damage,
-            delivery,
-        );
+        let scheduler = Scheduler::new(subscription, desktop.workers.clone(), delivery);
         self.connected(shared, bounds);
         Ok((scheduler, Renderer::new(bounds)))
+    }
+
+    async fn subscribe(
+        stream: &mut TcpStream,
+        surface: &SharedSurface,
+        buffer: &mut BytesMut,
+    ) -> io::Result<(Rect, Subscription)> {
+        let ready = Subscription::open(surface);
+        tokio::pin!(ready);
+        let mut early = stream.take(ClientMessage::MAX_BYTES as u64 + 1);
+        buffer.reserve(4096);
+        loop {
+            let read = tokio::select! {
+                biased;
+                live = &mut ready => return Ok(live),
+                result = early.read_buf(buffer) => result?,
+            };
+            if read == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if early.limit() == 0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
     }
 
     async fn negotiate(&mut self, stream: &mut TcpStream) -> io::Result<()> {
@@ -293,7 +316,7 @@ impl Input<'_> {
 
     fn acknowledge(&self, end: u64) {
         let socket = self.reader.as_ref();
-        self.control.acknowledge(end, || Transport::sample(socket));
+        self.control.ack(end, || Transport::sample(socket));
     }
 
     fn datagram(&mut self, packet: Packet) {
@@ -402,19 +425,18 @@ impl Input<'_> {
             return;
         }
         let held = previous | buttons;
-        if held & 0x78 != 0 {
+        if held & PointerEvent::WHEEL != 0 {
             self.control.interact(Interaction::Scroll);
         } else if held != 0 {
             self.control.interact(Interaction::Pointer(point));
         }
         self.pointer = Some(point);
-        let [x, y] = point;
-        let event = ServerEvent::PointerMove {
+        let pointer = PointerEvent {
             client_id: self.client.id,
+            position: point,
             button_mask: buttons,
-            x,
-            y,
         };
+        let event = ServerEvent::PointerMove(pointer);
         let _ = self.client.shared.events.send(event);
     }
 }

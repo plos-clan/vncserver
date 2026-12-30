@@ -1,11 +1,11 @@
 mod backend;
 mod buffer;
-mod channel;
 mod clipboard;
-mod damage;
+mod keyboard;
 mod pointer;
 mod session;
 
-pub use channel::EventSender;
-pub use pointer::{PointerEvent, PointerInput};
-pub use session::{Capture, CaptureHandle};
+pub use keyboard::KeyboardMode;
+pub use session::Capture;
+
+type Queue = wayland_client::QueueHandle<Capture>;

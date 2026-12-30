@@ -5,13 +5,11 @@ use std::os::fd::AsFd;
 use std::sync::{Arc, OnceLock};
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe::Receiver;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use vncserver::server::protocol::CLIPBOARD_BYTES;
 
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, event_created_child};
+use wayland_client::{Connection, Dispatch, Proxy, event_created_child};
 
 pub(super) use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_device_v1::ExtDataControlDeviceV1,
@@ -24,7 +22,8 @@ use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_offer_v1, ext_data_control_source_v1,
 };
 
-use crate::capture::Capture;
+use super::{Capture, Queue};
+use crate::server::{CLIPBOARD_BYTES, ClipboardSender};
 
 const MIME_UTF8: &str = "text/plain;charset=utf-8";
 
@@ -33,14 +32,14 @@ pub(super) struct Clipboard {
     device: ExtDataControlDeviceV1,
     reading: Option<JoinHandle<()>>,
     source: Option<ExtDataControlSourceV1>,
-    outgoing: mpsc::UnboundedSender<String>,
+    outgoing: ClipboardSender,
 }
 
 impl Clipboard {
-    pub fn bind(
+    pub(super) fn bind(
         globals: &GlobalList,
-        queue: &QueueHandle<Capture>,
-        outgoing: mpsc::UnboundedSender<String>,
+        queue: &Queue,
+        outgoing: ClipboardSender,
     ) -> Option<Self> {
         let manager: ExtDataControlManagerV1 = globals.bind(queue, 1..=1, ()).ok()?;
         let seat: WlSeat = globals.bind(queue, 1..=9, ()).ok()?;
@@ -54,7 +53,7 @@ impl Clipboard {
         })
     }
 
-    pub fn set_selection(&mut self, text: String, queue: &QueueHandle<Capture>) {
+    pub(super) fn set_selection(&mut self, text: String, queue: &Queue) {
         self.cancel_read();
         if let Some(old) = &self.source {
             let previous = old.data::<Arc<String>>();
@@ -97,7 +96,7 @@ impl Clipboard {
                 return;
             };
             if (1..=CLIPBOARD_BYTES).contains(&size) {
-                let _ = sender.send(text);
+                sender.send(&text);
             }
         });
         Some(task)
@@ -111,7 +110,7 @@ impl Dispatch<ExtDataControlDeviceV1, (), Capture> for Clipboard {
         event: ext_data_control_device_v1::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Capture>,
+        _: &Queue,
     ) {
         let Some(cb) = capture.clipboard.as_mut() else {
             return;
@@ -137,7 +136,7 @@ impl Dispatch<ExtDataControlOfferV1, OnceLock<()>, Capture> for Clipboard {
         event: ext_data_control_offer_v1::Event,
         utf8: &OnceLock<()>,
         _: &Connection,
-        _: &QueueHandle<Capture>,
+        _: &Queue,
     ) {
         if let ext_data_control_offer_v1::Event::Offer { mime_type } = event
             && mime_type == MIME_UTF8
@@ -154,7 +153,7 @@ impl Dispatch<ExtDataControlSourceV1, Arc<String>, Capture> for Clipboard {
         event: ext_data_control_source_v1::Event,
         text: &Arc<String>,
         _: &Connection,
-        _: &QueueHandle<Capture>,
+        _: &Queue,
     ) {
         use ext_data_control_source_v1::Event;
         let Some(cb) = capture.clipboard.as_mut() else {

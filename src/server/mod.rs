@@ -1,4 +1,3 @@
-mod areas;
 mod audit;
 mod auth;
 mod client;
@@ -6,11 +5,13 @@ mod damage;
 mod datagram;
 mod delivery;
 mod delta;
-pub mod framebuffer;
-pub mod protocol;
+mod desktop;
+mod protocol;
 mod render;
-mod updates;
+mod sender;
+mod update;
 mod vnc;
 
-pub use framebuffer::Framebuffer;
-pub use vnc::{ServerEvent, VncServer};
+pub use desktop::{ClipboardSender, Desktop};
+pub(crate) use protocol::CLIPBOARD_BYTES;
+pub use vnc::{PointerEvent, ServerEvent, VncServer};

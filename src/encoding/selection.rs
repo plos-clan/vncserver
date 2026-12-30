@@ -1,7 +1,7 @@
 use super::compression::{Algorithm, Compression, Level, Window};
 use super::format::Width;
 use super::{Effort, PixelFormat, Surface};
-use crate::rect::Rect;
+use crate::frame::Rect;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Still {
@@ -20,7 +20,7 @@ impl Still {
         (28, Self::Zrle(Algorithm::Zstd)),
     ];
 
-    pub fn id(self) -> i32 {
+    pub(super) fn id(self) -> i32 {
         let &(id, _) = Self::ENCODINGS
             .iter()
             .find(|&&(_, codec)| codec == self)
@@ -31,19 +31,24 @@ impl Still {
 
 #[derive(Clone, Copy)]
 pub(super) struct Options {
-    pub quality: Option<u8>,
+    pub(super) quality: Option<u8>,
     compression: u8,
-    pub primary: Still,
+    pub(super) primary: Still,
     alternate: Option<Algorithm>,
-    pub planar: bool,
+    pub(super) planar: bool,
 }
 
 impl Options {
-    pub fn policy(self, codec: Algorithm, effort: Effort, kind: Surface) -> Compression {
-        if codec == Algorithm::Zlib {
+    pub(super) fn compression(
+        self,
+        algorithm: Algorithm,
+        effort: Effort,
+        surface: Surface,
+    ) -> Compression {
+        if algorithm == Algorithm::Zlib {
             return Compression::Zlib(self.compression);
         }
-        let profile = self.quality.is_none().then_some(kind);
+        let profile = self.quality.is_none().then_some(surface);
         let level = match (effort, profile) {
             (Effort::Fastest, _) => Level::Fastest,
             (Effort::Fast, _) => Level::Fast,
@@ -54,7 +59,7 @@ impl Options {
         Compression::Zstd(level, Window::Tile)
     }
 
-    pub fn jpeg_quality(&self, format: PixelFormat) -> Option<u8> {
+    pub(super) fn jpeg_quality(&self, format: PixelFormat) -> Option<u8> {
         const LEVELS: [u8; 10] = [15, 29, 41, 42, 62, 77, 86, 89, 92, 100];
         if !matches!(self.primary, Still::Tight(_)) {
             return None;
@@ -65,7 +70,7 @@ impl Options {
         LEVELS.get(usize::from(self.quality?)).copied()
     }
 
-    pub fn zrle(self, surface: Surface) -> Option<Algorithm> {
+    pub(super) fn zrle(self, surface: Surface) -> Option<Algorithm> {
         match self.primary {
             Still::Zrle(codec) => Some(codec),
             Still::Tight(_) if surface == Surface::Flat => self.alternate,
@@ -73,7 +78,7 @@ impl Options {
         }
     }
 
-    pub fn tile_size(&self, bounds: Rect, limit: usize) -> (u16, u16) {
+    pub(super) fn tile_size(&self, bounds: Rect, limit: usize) -> (u16, u16) {
         let bytes = if matches!(self.primary, Still::Zrle(_)) {
             6
         } else {
@@ -82,7 +87,7 @@ impl Options {
         self.dimensions(bounds, (limit - 128) / bytes)
     }
 
-    pub fn dimensions(&self, bounds: Rect, area: usize) -> (u16, u16) {
+    pub(super) fn dimensions(&self, bounds: Rect, area: usize) -> (u16, u16) {
         let width = match self.primary {
             Still::Tight(_) => bounds.width.min(2048),
             _ => bounds.width,

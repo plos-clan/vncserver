@@ -3,7 +3,7 @@ use bytes::BytesMut;
 const SLOTS: usize = 2 * (u8::MAX as usize + 1);
 
 pub(super) struct IndexedPalette {
-    pub colors: Vec<[u8; 4]>,
+    pub(super) colors: Vec<[u8; 4]>,
     slots: [u16; SLOTS],
 }
 
@@ -17,7 +17,7 @@ impl Default for IndexedPalette {
 }
 
 impl IndexedPalette {
-    pub fn index<const N: usize>(
+    pub(super) fn index<const N: usize>(
         &mut self,
         pixels: impl ExactSizeIterator<Item = [u8; N]>,
         limit: usize,

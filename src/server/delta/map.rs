@@ -1,9 +1,9 @@
-use super::{ReferencePixel, Scan};
-use crate::encoding::{Fidelity, Rgba};
-use crate::rect::Rect;
-use crate::server::areas::{Areas, Columns, MAX_DAMAGE};
 use std::ops::Range;
 use wide::u32x16;
+
+use super::{ReferencePixel, Scan};
+use crate::encoding::Fidelity;
+use crate::frame::{Areas, Columns, MAX_DAMAGE, Rect, Rgba};
 
 const BLOCK: usize = u16::BITS as usize;
 const SIDE: usize = BLOCK / 4;
@@ -72,11 +72,11 @@ impl Cell {
 }
 
 pub(in crate::server) struct Zone {
-    pub rect: Rect,
-    pub changed: usize,
-    pub missing: usize,
-    pub continuous: bool,
-    pub isolated: bool,
+    pub(in crate::server) rect: Rect,
+    pub(in crate::server) changed: usize,
+    pub(in crate::server) missing: usize,
+    pub(in crate::server) continuous: bool,
+    pub(in crate::server) isolated: bool,
 }
 
 struct Axis {
@@ -127,7 +127,7 @@ pub(in crate::server) struct DamageMap {
 }
 
 impl DamageMap {
-    pub fn detect(&mut self, scan: &Scan<'_>) {
+    pub(in crate::server) fn detect(&mut self, scan: &Scan<'_>) {
         let area = scan.region;
         let width = usize::from(area.width);
         let height = usize::from(area.height);
@@ -140,7 +140,7 @@ impl DamageMap {
         self.cells.resize(pitch * rows, Cell::default());
         let stride = usize::from(scan.delta.bounds.width);
         let start = usize::from(area.y) * stride + usize::from(area.x);
-        let previous = scan.delta.pixels[start..].chunks(stride);
+        let previous = scan.previous[start..].chunks(stride);
         let local = Rect::new(0, 0, area.width, area.height);
         let lines = scan.image.rows(local).zip(previous);
         for (y, (pixels, old)) in lines.enumerate() {
@@ -227,40 +227,10 @@ impl DamageMap {
         )
     }
 
-    pub fn protect(&self, bounds: Rect) -> Option<Areas> {
+    pub(in crate::server) fn protect(&self, bounds: Rect) -> Option<Areas> {
         let mut islands = Areas::new();
-        let left = usize::from(bounds.x);
-        let top = usize::from(bounds.y);
-        let bottom = bounds.bottom() as usize;
-        let right = bounds.right() as usize;
-        for y in top..bottom {
-            let scan = (y - top).is_multiple_of(SIDE / 2) && y + SIDE <= bottom;
-            let stripe = y.is_multiple_of(BLOCK) && y + BLOCK <= bottom;
-            let columns = left / BLOCK..right.div_ceil(BLOCK);
-            let mut carry = 0;
-            for column in columns {
-                let x = column * BLOCK;
-                let row = self.line(x, y);
-                if row == 0 && x >= left && x + BLOCK <= right {
-                    let line = Rect::new(x as u16, y as u16, BLOCK as u16, 1);
-                    Self::island(&mut islands, line);
-                }
-                if stripe && x >= left && x + BLOCK <= right {
-                    let cell = &self.cells[y / BLOCK * self.pitch + column];
-                    cell.stripes(&mut islands, x, y);
-                }
-                if !scan {
-                    continue;
-                }
-                let bits = (y + 1..y + SIDE).fold(row, |n, i| n | self.line(x, i));
-                let skip = left.saturating_sub(x);
-                let end = (right - x).min(BLOCK);
-                let mask = (1u32 << end) - (1u32 << skip);
-                let free = !u32::from(bits) & mask;
-                let joined = (free << BLOCK) | carry;
-                Self::runs(&mut islands, x, y, joined);
-                carry = free;
-            }
+        for y in usize::from(bounds.y)..bounds.bottom() as usize {
+            self.protect_row(bounds, y, &mut islands);
         }
         let mut covered = 0;
         for rect in &mut islands {
@@ -268,6 +238,41 @@ impl DamageMap {
             covered += rect.area();
         }
         (covered <= bounds.area() / 8).then_some(islands)
+    }
+
+    fn protect_row(&self, bounds: Rect, y: usize, islands: &mut Areas) {
+        let left = usize::from(bounds.x);
+        let right = bounds.right() as usize;
+        let bottom = bounds.bottom() as usize;
+        let offset = y - usize::from(bounds.y);
+        let scan = offset.is_multiple_of(SIDE / 2) && y + SIDE <= bottom;
+        let stripe = y.is_multiple_of(BLOCK) && y + BLOCK <= bottom;
+        let start = y / BLOCK * self.pitch;
+        let mut carry = 0;
+        for column in left / BLOCK..right.div_ceil(BLOCK) {
+            let x = column * BLOCK;
+            let whole = x >= left && x + BLOCK <= right;
+            let cell = &self.cells[start + column];
+            let row = cell.lines[y % BLOCK].moving;
+            if whole && row == 0 {
+                let line = Rect::new(x as u16, y as u16, BLOCK as u16, 1);
+                Self::island(islands, line);
+            }
+            if whole && stripe {
+                cell.stripes(islands, x, y);
+            }
+            if !scan {
+                continue;
+            }
+            let bits = (y + 1..y + SIDE).fold(row, |n, i| n | self.line(x, i));
+            let skip = left.saturating_sub(x);
+            let end = (right - x).min(BLOCK);
+            let mask = (1u32 << end) - (1u32 << skip);
+            let free = !u32::from(bits) & mask;
+            let joined = (free << BLOCK) | carry;
+            Self::runs(islands, x, y, joined);
+            carry = free;
+        }
     }
 
     fn runs(islands: &mut Areas, x: usize, y: usize, free: u32) {

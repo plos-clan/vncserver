@@ -2,27 +2,26 @@ mod batch;
 mod compression;
 mod format;
 mod h264;
-mod image;
 mod layout;
 mod palette;
 mod planar;
 mod selection;
+mod surface;
 mod tight;
 mod zrle;
 
-use crate::rect::Rect;
+use crate::frame::{Image, ImageRegion, Rect, Rgba};
 pub(crate) use batch::{Batch, BatchPlan, Encoded, Fidelity, History, JpegMode};
 use compression::Algorithm;
 pub(crate) use compression::{Effort, Level, ZstdFrame};
-pub use format::PixelFormat;
+pub(crate) use format::PixelFormat;
 pub(crate) use h264::{FrameKind, Video, VideoCost};
 pub(crate) use h264::{Picture, VideoBudget, VideoFrame, VideoRegion};
-pub(crate) use image::{Image, Rgba};
-pub(crate) use layout::Surface;
 use layout::{Analysis, Layout};
 use planar::Planar;
 pub(crate) use selection::Selection;
 use selection::{Options, Still};
+pub(crate) use surface::Surface;
 use tight::TightEncoder;
 use zrle::ZrleEncoder;
 
@@ -47,11 +46,15 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
-    pub fn configure(&mut self, format: Option<PixelFormat>, codecs: Option<Selection>) {
-        if let Some(format) = format {
+    pub(crate) fn configure(
+        &mut self,
+        pixel_format: Option<PixelFormat>,
+        selection: Option<Selection>,
+    ) {
+        if let Some(format) = pixel_format {
             self.format = format;
         }
-        if let Some(selected) = codecs {
+        if let Some(selected) = selection {
             self.options = selected.options;
             self.pages = selected.pages;
             self.copy_rect = selected.copy_rect;
@@ -62,14 +65,14 @@ impl Encoder {
         self.tight.reset = true;
     }
 
-    pub fn invalidate(&mut self, region: Rect) {
+    pub(crate) fn invalidate(&mut self, region: Rect) {
         self.tight.reset = true;
         if let Some(video) = &mut self.video {
             video.invalidate(region);
         }
     }
 
-    pub fn feedback(
+    pub(crate) fn feedback(
         &mut self,
         image: Image<'_>,
         output: &mut bytes::BytesMut,
@@ -82,27 +85,27 @@ impl Encoder {
         } else {
             output.put_i32(PLANAR);
         }
-        self.planar.encode(image, Level::Fastest, output)
+        self.planar.encode(image.into(), Level::Fastest, output)
     }
 
-    pub fn planar_enabled(&self) -> bool {
+    pub(crate) fn planar_enabled(&self) -> bool {
         self.options.planar
             && self.format == PixelFormat::RGBA32
             && self.options.primary == Still::Tight(Algorithm::Zstd)
     }
 
-    pub fn tile_limit(&self) -> usize {
+    pub(crate) fn tile_limit(&self) -> usize {
         if self.options.primary == Still::Raw && self.options.quality.is_none() {
             return usize::MAX;
         }
         192 * 1024
     }
 
-    pub fn independent(&self) -> bool {
+    pub(crate) fn independent(&self) -> bool {
         !matches!(self.options.primary, Still::Zrle(_))
     }
 
-    pub fn minimum_batch(&self) -> usize {
+    pub(crate) fn minimum_batch(&self) -> usize {
         match self.options.primary {
             Still::Raw => 128 + 4,
             Still::Tight(_) => 128 + 16 * 8 * 4,
@@ -110,7 +113,17 @@ impl Encoder {
         }
     }
 
-    pub fn layout(&mut self, image: Image<'_>, native: bool) -> &[(Rect, Surface)] {
+    pub(crate) fn uniform(&self, image: Image<'_>) -> Option<Surface> {
+        if !matches!(self.options.primary, Still::Tight(_)) {
+            return None;
+        }
+        if image.pixels.first() != image.pixels.last() {
+            return None;
+        }
+        ImageRegion::from(image).solid().map(Surface::Solid)
+    }
+
+    pub(crate) fn layout(&mut self, src: Image<'_>, native: bool) -> &[(Rect, Surface)] {
         let zstd = self.options.primary == Still::Tight(Algorithm::Zstd);
         let jpeg = self.options.jpeg_quality(self.format).is_some();
         let analysis = if jpeg && !native {
@@ -120,6 +133,6 @@ impl Encoder {
         } else {
             Analysis::Whole
         };
-        self.layout.divide(image, analysis)
+        self.layout.split_zones(src, analysis)
     }
 }

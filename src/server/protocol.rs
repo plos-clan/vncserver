@@ -1,16 +1,17 @@
-use super::datagram;
-use crate::encoding::{PixelFormat, Selection};
-use crate::rect::Rect;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use smallvec::SmallVec;
 use std::io::{self, Error, ErrorKind::InvalidData};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub const CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
-pub const PROTOCOL_VERSION: &[u8; 12] = b"RFB 003.008\n";
-pub const ENCODING_DESKTOP_SIZE: i32 = -223;
-pub const ENCODING_FENCE: i32 = -312;
-pub const ENCODING_CONTINUOUS_UPDATES: i32 = -313;
+use super::datagram;
+use crate::encoding::{PixelFormat, Selection};
+use crate::frame::Rect;
+
+pub(crate) const CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const PROTOCOL_VERSION: &[u8; 12] = b"RFB 003.008\n";
+pub(super) const ENCODING_DESKTOP_SIZE: i32 = -223;
+pub(super) const ENCODING_FENCE: i32 = -312;
+pub(super) const ENCODING_CONTINUOUS_UPDATES: i32 = -313;
 
 pub(super) enum ServerReply {
     Fence(Bytes),
@@ -23,9 +24,10 @@ pub(super) enum ServerReply {
 }
 
 impl ServerReply {
-    pub const PROBE_BYTES: usize = 17;
+    pub(super) const PROBE_BYTES: usize = 17;
+    pub(super) const END_CONTINUOUS: u8 = 150;
 
-    pub fn probe(end: u64) -> [u8; Self::PROBE_BYTES] {
+    pub(super) fn probe(end: u64) -> [u8; Self::PROBE_BYTES] {
         let mut packet = [0; Self::PROBE_BYTES];
         packet[..9].copy_from_slice(&[248, 0, 0, 0, 0x80, 0, 0, 1, 8]);
         packet[9..].copy_from_slice(&end.to_be_bytes());
@@ -34,7 +36,7 @@ impl ServerReply {
 }
 
 #[derive(Default)]
-pub struct Capabilities {
+pub(super) struct Capabilities {
     pub(super) pixels: Selection,
     pub(super) fence: bool,
     pub(super) continuous: bool,
@@ -70,7 +72,7 @@ impl Capabilities {
     }
 }
 
-pub enum DisplayCommand {
+pub(super) enum DisplayCommand {
     SetPixelFormat(PixelFormat),
     SetEncodings(Capabilities),
     UpdateRequest { incremental: bool, region: Rect },
@@ -82,7 +84,9 @@ impl DisplayCommand {
         let enabled = data.get_u8() != 0;
         let x = data.get_u16();
         let y = data.get_u16();
-        let region = Rect::new(x, y, data.get_u16(), data.get_u16());
+        let width = data.get_u16().min(u16::MAX - x);
+        let height = data.get_u16().min(u16::MAX - y);
+        let region = Rect::new(x, y, width, height);
         if kind == 150 {
             return Self::ContinuousUpdates { enabled, region };
         }
@@ -93,7 +97,7 @@ impl DisplayCommand {
     }
 }
 
-pub enum ClientMessage {
+pub(super) enum ClientMessage {
     Display(DisplayCommand),
     Datagram([u8; 48]),
     Receipt { loss: u8, sequence: u64 },
@@ -106,6 +110,8 @@ pub enum ClientMessage {
 }
 
 impl ClientMessage {
+    pub(super) const MAX_BYTES: usize = CLIPBOARD_BYTES + 8;
+
     pub(super) async fn read(
         stream: &mut (impl AsyncRead + Unpin),
         input: &mut BytesMut,
@@ -211,25 +217,25 @@ impl ClientMessage {
     }
 }
 
-pub(crate) struct FrameUpdate;
+pub(super) struct FrameUpdate;
 
 impl FrameUpdate {
-    pub const RECTANGLE_HEADER_BYTES: usize = 12;
-    pub const MIN_BYTES: usize = 4 + Self::RECTANGLE_HEADER_BYTES + 4;
+    pub(super) const RECTANGLE_HEADER_BYTES: usize = 12;
+    pub(super) const MIN_BYTES: usize = 4 + Self::RECTANGLE_HEADER_BYTES + 4;
 
-    pub fn header(output: &mut BytesMut, count: u16) {
+    pub(super) fn header(output: &mut BytesMut, count: u16) {
         output.put_u16(0);
         output.put_u16(count);
     }
 
-    pub fn coordinates(output: &mut BytesMut, rect: Rect) {
+    pub(super) fn coordinates(output: &mut BytesMut, rect: Rect) {
         output.put_u16(rect.x);
         output.put_u16(rect.y);
         output.put_u16(rect.width);
         output.put_u16(rect.height);
     }
 
-    pub fn rectangle(output: &mut BytesMut, rect: Rect, encoding: i32) {
+    pub(super) fn rectangle(output: &mut BytesMut, rect: Rect, encoding: i32) {
         Self::coordinates(output, rect);
         output.put_i32(encoding);
     }

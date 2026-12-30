@@ -2,10 +2,10 @@ use bytes::{BufMut, BytesMut};
 use std::io;
 
 use super::compression::Level;
-use super::image::Region;
+use super::surface::Texture;
 use super::tight::{Filter, Format, JpegSettings};
-use super::{Effort, Encoder, Image, Still, Surface};
-use crate::rect::Rect;
+use super::{Effort, Encoder, Still, Surface};
+use crate::frame::{Image, ImageRegion, Rect};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum History {
@@ -28,54 +28,85 @@ pub(crate) enum Encoded {
 
 enum Method {
     Tight(Filter),
-    Planar(Level),
+    Planar {
+        level: Level,
+        fallback: Option<JpegSettings>,
+    },
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum JpegMode {
     Compact,
-    Adaptive(f64),
+    Adaptive { rate: f64, chroma_budget: bool },
     High,
 }
 
 pub(crate) struct BatchPlan {
-    pub history: History,
-    pub effort: Effort,
-    pub jpeg: Option<JpegMode>,
-    pub photo_effort: Effort,
-    pub limit: usize,
+    pub(crate) history: History,
+    pub(crate) effort: Effort,
+    pub(crate) jpeg: Option<JpegMode>,
+    pub(crate) photo_effort: Effort,
+    pub(crate) limit: usize,
 }
 
 impl BatchPlan {
-    fn method(&self, surface: Surface, encoder: &Encoder) -> Method {
-        if surface == Surface::Text && self.history != History::Ordered {
+    fn effort(&self, surface: Surface) -> Effort {
+        use Effort::{Balanced, Fast, Fastest};
+        match (surface, self.effort) {
+            (Surface::Gradient, _) | (_, Fastest) => Fastest,
+            (Surface::Text, Fast) if self.history == History::Linked => Balanced,
+            (Surface::Illustration | Surface::Photo, _) => self.photo_effort,
+            _ => self.effort,
+        }
+    }
+
+    fn jpeg_settings(&self, kind: Surface, encoder: &Encoder) -> Option<JpegSettings> {
+        if !matches!(kind, Surface::Photo | Surface::Illustration) {
+            return None;
+        }
+        let mode = self.jpeg?;
+        let base = encoder.options.jpeg_quality(encoder.format)?;
+        let extra = match (mode, kind) {
+            (JpegMode::High, _) => 6,
+            (_, Surface::Illustration) => 3,
+            _ => 0,
+        };
+        let quality = (base + extra).min(100);
+        Some(JpegSettings { quality, mode })
+    }
+
+    fn method(&self, src: ImageRegion<'_>, kind: Surface, encoder: &Encoder) -> Method {
+        if kind == Surface::Text && self.history == History::Linked {
             return Method::Tight(Filter::Text);
         }
-        if matches!(surface, Surface::Flat | Surface::Text) {
+        if matches!(kind, Surface::Flat | Surface::Text) {
             return Method::Tight(Filter::Copy);
         }
-        if matches!(surface, Surface::Photo | Surface::Illustration)
-            && let Some(mode) = self.jpeg
-            && let Some(quality) = encoder.options.jpeg_quality(encoder.format)
-        {
-            let extra = match (mode, surface) {
-                (JpegMode::High, _) => 6,
-                (_, Surface::Illustration) => 3,
-                _ => 0,
+        let planar = encoder.planar_enabled();
+        if let Some(settings) = self.jpeg_settings(kind, encoder) {
+            if !planar || !Texture::predictable(src) {
+                return Method::Tight(Filter::Jpeg(settings));
+            }
+            return Method::Planar {
+                level: Level::Fast,
+                fallback: Some(settings),
             };
-            let quality = (quality + extra).min(100);
-            let settings = JpegSettings { quality, mode };
-            return Method::Tight(Filter::Jpeg(settings));
         }
-        if !encoder.planar_enabled() {
-            return Method::Tight(Filter::Continuous);
+        if !encoder.format.tight_rgb() || !Texture::correlated(src) {
+            return Method::Tight(Filter::Copy);
         }
-        let level = match (surface, self.effort) {
-            (Surface::Gradient, Effort::Fastest) => Level::Fastest,
-            (Surface::Gradient, _) => Level::Fast,
-            _ => Level::Fastest,
+        if !planar {
+            return Method::Tight(Filter::Gradient);
+        }
+        let level = if kind == Surface::Gradient {
+            Level::Fast
+        } else {
+            Level::Fastest
         };
-        Method::Planar(level)
+        Method::Planar {
+            level,
+            fallback: None,
+        }
     }
 }
 
@@ -95,7 +126,7 @@ impl Default for Density {
 
 impl Density {
     fn sample(&mut self, kind: Surface, pixels: usize, bytes: usize) {
-        if pixels < 4096 {
+        if pixels < 4096 || matches!(kind, Surface::Solid(_)) {
             return;
         }
         let rate = (bytes as f64 / pixels as f64).clamp(0.25, 4.0);
@@ -122,15 +153,15 @@ pub(crate) struct Batch<'a> {
 }
 
 impl<'a> Batch<'a> {
-    pub fn new(encoder: &'a mut Encoder, plan: BatchPlan) -> Self {
+    pub(crate) fn new(encoder: &'a mut Encoder, plan: BatchPlan) -> Self {
         Self { encoder, plan }
     }
 
-    pub fn finish(self, publish: bool) {
+    pub(crate) fn finish(self, publish: bool) {
         self.encoder.tight.reset |= !publish;
     }
 
-    pub fn partition(&self, tile: Rect, room: usize) -> Option<Rect> {
+    pub(crate) fn partition(&self, tile: Rect, room: usize) -> Option<Rect> {
         if room < self.encoder.minimum_batch() {
             return None;
         }
@@ -143,17 +174,20 @@ impl<'a> Batch<'a> {
         (head != tile).then_some(head)
     }
 
-    pub fn fit(&self, mut tile: Rect, kind: Surface, used: usize) -> Option<Rect> {
+    pub(crate) fn fit(&self, mut tile: Rect, kind: Surface, used: usize) -> Option<Rect> {
         let encoder = &self.encoder;
         let options = encoder.options;
+        if matches!(kind, Surface::Solid(_)) {
+            (tile.width, tile.height) = options.dimensions(tile, tile.area());
+            return Some(tile);
+        }
         let remaining = self.plan.limit.saturating_sub(used);
         let room = remaining.min(encoder.tile_limit());
         if room < encoder.minimum_batch() {
             return None;
         }
         let photo = matches!(kind, Surface::Photo | Surface::Illustration);
-        let jpeg = photo && self.plan.jpeg.is_some();
-        if !jpeg || options.jpeg_quality(encoder.format).is_none() {
+        if self.plan.jpeg_settings(kind, encoder).is_none() {
             let continuous = photo || kind == Surface::Gradient;
             if !matches!(options.primary, Still::Tight(_)) {
                 (tile.width, tile.height) = options.tile_size(tile, room);
@@ -177,7 +211,7 @@ impl<'a> Batch<'a> {
         Some(tile)
     }
 
-    pub fn encode(
+    pub(crate) fn encode(
         &mut self,
         image: Image<'_>,
         rect: Rect,
@@ -187,7 +221,7 @@ impl<'a> Batch<'a> {
         let start = output.len();
         let room = self.plan.limit.saturating_sub(start);
         let format = self.encoder.format;
-        let region = Region { image, rect };
+        let region = ImageRegion { image, rect };
         if self.encoder.options.primary == Still::Raw {
             return Ok(format.raw(region, room, output));
         }
@@ -203,69 +237,75 @@ impl<'a> Batch<'a> {
         if output.len() <= self.plan.limit {
             return Ok(result);
         }
-        self.encoder.tight.reset = true;
         output.truncate(start);
+        if matches!(surface, Surface::Solid(_)) {
+            return Ok(Encoded::Full);
+        }
+        self.encoder.tight.reset = true;
         Ok(format.raw(region, room, output))
     }
 
     fn compress(
         &mut self,
-        source: Region<'_>,
+        source: ImageRegion<'_>,
         surface: Surface,
         output: &mut BytesMut,
     ) -> io::Result<Encoded> {
+        let exact = Encoded::Written(Fidelity::Exact);
         let encoder = &mut *self.encoder;
         let options = encoder.options;
         let format = encoder.format;
         let tight = matches!(options.primary, Still::Tight(_));
-        let method = self.plan.method(surface, encoder);
-        let region = if tight {
-            let image = source.crop(&mut encoder.crop);
-            let rect = Rect::new(0, 0, image.width, image.height);
-            Region { image, rect }
-        } else {
-            source
+        let fill = match surface {
+            Surface::Solid(color) => Some(color),
+            Surface::Flat if tight => source.solid(),
+            _ => None,
         };
-        let image = region.image;
-        let ordered = self.plan.history == History::Ordered;
-        let effort = match (surface, self.plan.effort) {
-            (Surface::Gradient, _) | (_, Effort::Fastest) => Effort::Fastest,
-            (Surface::Text, Effort::Fast) if !ordered => Effort::Balanced,
-            (Surface::Illustration | Surface::Photo, _) => self.plan.photo_effort,
-            _ => self.plan.effort,
-        };
+        if let Some(color) = fill {
+            output.put_i32(options.primary.id());
+            format.fill(color, output);
+            return Ok(exact);
+        }
+        let effort = self.plan.effort(surface);
         let room = self.plan.limit.saturating_sub(output.len() + 8);
         let limit = if tight {
-            room.min(region.rect.area().div_ceil(8) + 64)
+            room.min(source.rect.area().div_ceil(8) + 64)
         } else {
             room
         };
-        if ordered
+        if self.plan.history == History::Ordered
             && let Some(codec) = options.zrle(surface)
-            && encoder.zrle.prepare(region, format, limit)
+            && encoder.zrle.prepare(source, format, limit)
         {
-            let compression = options.policy(codec, effort, surface);
+            let compression = options.compression(codec, effort, surface);
             output.put_i32(Still::Zrle(codec).id());
             encoder.zrle.write(compression, output)?;
-            return Ok(Encoded::Written(Fidelity::Exact));
+            return Ok(exact);
         }
         let Still::Tight(codec) = options.primary else {
             return Ok(Encoded::Full);
         };
+        let method = self.plan.method(source, surface, encoder);
         let filter = match method {
-            Method::Planar(_) if !image.correlated() => Filter::Copy,
-            Method::Planar(level) => {
-                output.put_i32(super::PLANAR);
-                encoder.planar.encode(image, level, output)?;
-                return Ok(Encoded::Written(Fidelity::Exact));
-            }
             Method::Tight(filter) => filter,
+            Method::Planar { level, fallback } => {
+                let start = output.len();
+                output.put_i32(super::PLANAR);
+                encoder.planar.encode(source, level, output)?;
+                let jpeg = fallback.filter(|_| output.len() - start > limit);
+                let Some(settings) = jpeg else {
+                    return Ok(exact);
+                };
+                output.truncate(start);
+                Filter::Jpeg(settings)
+            }
         };
         let settings = Format {
             pixels: format,
-            compression: options.policy(codec, effort, surface),
+            compression: options.compression(codec, effort, surface),
             filter,
         };
+        let image = source.crop(&mut encoder.crop);
         output.put_i32(options.primary.id());
         encoder.tight.encode(image, settings, output)
     }

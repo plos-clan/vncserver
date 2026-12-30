@@ -3,30 +3,31 @@ use std::time::Instant;
 
 use super::scroll::{ANCHOR, Anchor, ScrollSearch};
 use super::{Changes, CopyRect, Delta, ReferencePixel};
-use crate::encoding::Image;
-use crate::rect::Rect;
+use crate::frame::{Image, Rect};
 use crate::server::protocol::FrameUpdate;
 
 pub(in crate::server) struct Scan<'a> {
-    pub delta: &'a Delta,
+    pub(in crate::server) delta: &'a Delta,
+    pub(super) previous: &'a [ReferencePixel],
     candidate: OnceCell<Option<CopyRect>>,
-    pub image: Image<'a>,
-    pub region: Rect,
+    pub(in crate::server) image: Image<'a>,
+    pub(in crate::server) region: Rect,
 }
 
 impl<'a> Scan<'a> {
-    pub fn new(delta: &'a Delta, region: Rect, image: Image<'a>) -> Self {
-        debug_assert_eq!(region.intersect(delta.bounds), Some(region));
-        debug_assert_eq!((region.width, region.height), (image.width, image.height));
-        Self {
+    pub(crate) fn new(delta: &'a Delta, rect: Rect, image: Image<'a>) -> Option<Self> {
+        debug_assert_eq!(rect.intersect(delta.bounds), Some(rect));
+        debug_assert_eq!((rect.width, rect.height), (image.width, image.height));
+        Some(Self {
             delta,
-            region,
+            previous: delta.pixels.as_deref()?,
+            region: rect,
             image,
             candidate: OnceCell::new(),
-        }
+        })
     }
 
-    pub fn shift(&self, changes: &mut Changes) -> Option<CopyRect> {
+    pub(in crate::server) fn shift(&self, changes: &mut Changes) -> Option<CopyRect> {
         let search = self.search(self.region);
         let candidate = *self.candidate.get_or_init(|| search.candidate());
         let copy = search.exact(candidate?)?;
@@ -40,20 +41,25 @@ impl<'a> Scan<'a> {
         Some(copy)
     }
 
-    pub fn locate(&self, changes: &mut Changes, crop: Rect, solid: bool) {
-        changes.original.clear();
-        changes.copies.clear();
-        changes.patches.clear();
+    pub(in crate::server) fn locate(&self, out: &mut Changes, crop: Rect, solid: bool) {
+        out.original.clear();
+        out.copies.clear();
+        out.patches.clear();
         if solid {
-            changes.original.push(crop);
+            out.original.push(crop);
             return;
         }
-        for row in changes.map.spans(crop) {
-            self.add_row(&mut changes.original, row);
+        for row in out.map.spans(crop) {
+            self.add_row(&mut out.original, row);
         }
     }
 
-    pub fn scroll(&self, changes: &mut Changes, bounds: Rect, deadline: Instant) -> bool {
+    pub(in crate::server) fn scroll(
+        &self,
+        changes: &mut Changes,
+        bounds: Rect,
+        deadline: Instant,
+    ) -> bool {
         let bytes = FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
         let cost = &self.delta.cost;
         if cost.merge(bounds.area(), bytes) || Instant::now() >= deadline {
@@ -104,12 +110,12 @@ impl<'a> Scan<'a> {
             region: bounds,
             current: &self.image.pixels[start..],
             pitch,
-            reference: &self.delta.pixels[offset..],
+            reference: &self.previous[offset..],
             stride,
         }
     }
 
-    pub fn merge(&self, bands: &mut Vec<Rect>) {
+    pub(in crate::server) fn merge(&self, bands: &mut Vec<Rect>) {
         if bands.len() < 2 {
             return;
         }
@@ -131,7 +137,7 @@ impl<'a> Scan<'a> {
         let start = y * stride + x;
         for (y, row) in self.image.rows(crop).enumerate() {
             let offset = start + y * stride;
-            let previous = &self.delta.pixels[offset..offset + width];
+            let previous = &self.previous[offset..offset + width];
             let mut differs = row
                 .iter()
                 .zip(previous)
@@ -172,7 +178,7 @@ impl<'a> Scan<'a> {
         let offset = usize::from(source.y) * stride + usize::from(source.x);
         let strip = Strip {
             pixels: &self.image.pixels[start..],
-            reference: &self.delta.pixels[offset..],
+            reference: &self.previous[offset..],
             pitch,
             stride,
             source,

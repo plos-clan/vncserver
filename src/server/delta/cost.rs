@@ -12,7 +12,12 @@ pub(in crate::server) struct Cost {
 }
 
 impl Cost {
-    pub fn record(&mut self, pixels: usize, bytes: Option<usize>, elapsed: Duration) {
+    pub(in crate::server) fn record(
+        &mut self,
+        pixels: usize,
+        bytes: Option<usize>,
+        elapsed: Duration,
+    ) {
         let elapsed = elapsed.as_secs_f64();
         let Some(bytes) = bytes.filter(|_| pixels > 0) else {
             self.seconds += elapsed;
@@ -32,7 +37,7 @@ impl Cost {
         pixels as f64 * self.bytes <= headers as f64 * self.pixels
     }
 
-    pub fn predict(&self, area: usize) -> (usize, Duration) {
+    pub(in crate::server) fn predict(&self, area: usize) -> (usize, Duration) {
         if self.pixels == 0.0 {
             return (area / 8, Duration::ZERO);
         }
@@ -42,7 +47,7 @@ impl Cost {
         (bytes, work)
     }
 
-    pub fn capacity(&self, budget: usize) -> usize {
+    pub(in crate::server) fn capacity(&self, budget: usize) -> usize {
         if self.bytes == 0.0 {
             return budget.max(1);
         }
@@ -50,12 +55,12 @@ impl Cost {
         (pixels as usize).max(1)
     }
 
-    pub fn fits(&self, area: usize, estimate: usize, room: usize) -> bool {
+    pub(in crate::server) fn fits(&self, area: usize, bytes: usize, room: usize) -> bool {
         let recent = self.bytes * area as f64 / self.pixels.max(1.0);
-        estimate.max(recent as usize) <= room / 2
+        bytes.max(recent as usize) <= room / 2
     }
 
-    pub fn photo_effort(&self, area: usize, budget: Option<Budget>) -> Effort {
+    pub(in crate::server) fn photo(&self, area: usize, budget: Option<Budget>) -> Effort {
         let Some(link) = budget else {
             return Effort::Fast;
         };
@@ -69,7 +74,12 @@ impl Cost {
         }
     }
 
-    pub fn choose(&mut self, area: usize, link: Option<Budget>, limit: usize) -> Effort {
+    pub(in crate::server) fn choose(
+        &mut self,
+        area: usize,
+        link: Option<Budget>,
+        limit: usize,
+    ) -> Effort {
         use Effort::*;
 
         let Some(link) = link else {

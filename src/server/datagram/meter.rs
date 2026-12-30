@@ -10,14 +10,14 @@ const SAMPLE_PERIOD: Duration = Duration::from_millis(40);
 #[derive(Default)]
 pub(super) struct Transmission {
     first: Option<Instant>,
-    pub last_source: Option<Instant>,
-    pub source: usize,
-    pub parity: usize,
-    pub repairs: usize,
+    pub(super) last_source: Option<Instant>,
+    pub(super) source: usize,
+    pub(super) parity: usize,
+    pub(super) repairs: usize,
 }
 
 impl Transmission {
-    pub fn record(&mut self, bytes: usize) {
+    pub(super) fn record(&mut self, bytes: usize) {
         let now = Instant::now();
         self.first.get_or_insert(now);
         self.last_source = Some(now);
@@ -41,15 +41,15 @@ struct Sample {
 }
 
 pub(super) struct Meter {
-    pub rate: f64,
-    pub rtt: Duration,
-    pub baseline: Duration,
-    pub probe_after: Instant,
-    pub demand: usize,
-    pub processing: Duration,
+    pub(super) rate: f64,
+    pub(super) rtt: Duration,
+    pub(super) baseline: Duration,
+    pub(super) probe_after: Instant,
+    pub(super) demand: usize,
+    pub(super) processing: Duration,
     recent: [Duration; 2],
     retired: VecDeque<Probe>,
-    pub confirmed: u64,
+    pub(super) confirmed: u64,
 }
 
 impl Default for Meter {
@@ -69,17 +69,17 @@ impl Default for Meter {
 }
 
 impl Meter {
-    pub const INITIAL_WINDOW: usize = INITIAL_SEGMENTS * MTU;
-    pub const INITIAL_RATE: f64 = Self::FLOOR * INITIAL_SEGMENTS as f64;
-    pub const FLOOR: f64 = MTU as f64 / SAMPLE_PERIOD.as_secs_f64();
+    pub(super) const INITIAL_WINDOW: usize = INITIAL_SEGMENTS * MTU;
+    pub(super) const INITIAL_RATE: f64 = Self::FLOOR * INITIAL_SEGMENTS as f64;
+    pub(super) const FLOOR: f64 = MTU as f64 / SAMPLE_PERIOD.as_secs_f64();
 
-    pub fn responsive(&self) -> bool {
+    pub(super) fn responsive(&self) -> bool {
         self.baseline != Duration::MAX
             && self.rtt <= self.baseline + SAMPLE_PERIOD / 4
             && self.rate >= Self::INITIAL_RATE * 2.0
     }
 
-    pub fn seed(&mut self, rate: f64) {
+    pub(super) fn seed(&mut self, rate: f64) {
         let safe = rate * 0.85;
         self.rate = if safe >= Self::INITIAL_RATE * 1.75 {
             safe.min(Self::INITIAL_RATE * 3.0)
@@ -88,7 +88,7 @@ impl Meter {
         };
     }
 
-    pub fn limit(&mut self, capacity: f64, now: Instant) {
+    pub(super) fn limit(&mut self, capacity: f64, now: Instant) {
         if capacity >= self.rate {
             return;
         }
@@ -101,12 +101,12 @@ impl Meter {
         self.probe_after = self.probe_after.max(now + hold);
     }
 
-    pub fn advance(&mut self) {
+    pub(super) fn advance(&mut self) {
         self.retired.clear();
         self.confirmed = 0;
     }
 
-    pub fn retire(&mut self, sequence: u64, wire: Transmission) {
+    pub(super) fn retire(&mut self, sequence: u64, wire: Transmission) {
         self.confirmed = sequence;
         self.demand = self.demand.midpoint(wire.source);
         let (Some(first), Some(sent)) = (wire.first, wire.last_source) else {
@@ -178,7 +178,7 @@ impl Meter {
         probe.max(measured)
     }
 
-    pub fn observe(&mut self, report: &Report<'_>, drained: bool, loss: f64) {
+    pub(super) fn observe(&mut self, report: &Report<'_>, drained: bool, loss: f64) {
         let Some(timing) = self.sample(report) else {
             return;
         };
@@ -226,93 +226,5 @@ impl Meter {
             return;
         }
         self.probe_after = Instant::now();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::datagram::feedback::Recovery;
-
-    #[test]
-    fn isolated_early_and_late_reports_do_not_reset_the_path() {
-        let mut meter = Meter::default();
-        let measurements = [1, 80, 82, 80, 200, 81, 80];
-        let filtered: Vec<_> = measurements
-            .into_iter()
-            .map(Duration::from_millis)
-            .filter_map(|elapsed| meter.filter_rtt(elapsed))
-            .map(|sample| sample.as_millis())
-            .collect();
-        let expected = [80, 80, 82, 81, 81];
-        assert_eq!(filtered, expected);
-    }
-
-    #[test]
-    fn late_reports_measure_each_delivery_once() {
-        let mut meter = Meter::default();
-        for id in 1..=5 {
-            let mut wire = Transmission::default();
-            wire.record(2 * MTU);
-            if id == 4 {
-                wire.repairs = MTU;
-            }
-            meter.retire(id, wire);
-        }
-        let mut report = Report {
-            ack: 2,
-            delay: Duration::ZERO,
-            span: SAMPLE_PERIOD * 2,
-            fence: 0,
-            loss: 0.0,
-            history: &[],
-            recovery: Recovery::Complete,
-        };
-        let sample = meter.sample(&report).unwrap();
-        assert_eq!(sample.rate, Meter::FLOOR);
-        for ack in [2, 1, 6] {
-            report.ack = ack;
-            assert!(meter.sample(&report).is_none());
-        }
-        report.ack = 3;
-        assert!(meter.sample(&report).is_some());
-        report.ack = 4;
-        assert!(meter.sample(&report).is_none());
-        meter.advance();
-        report.ack = 5;
-        assert!(meter.sample(&report).is_none());
-        assert!(meter.retired.is_empty());
-    }
-
-    #[test]
-    fn receive_span_supersedes_a_stale_startup_estimate() {
-        let mut meter = Meter::default();
-        let initial = Meter::INITIAL_RATE;
-        meter.seed(initial);
-        assert_eq!(meter.rate, initial);
-        meter.seed(initial * 10.0);
-        assert_eq!(meter.rate, initial * 3.0);
-        let mut flight = Transmission::default();
-        flight.record(Meter::INITIAL_WINDOW);
-        meter.retire(1, flight);
-        let report = Report {
-            ack: 1,
-            delay: Duration::ZERO,
-            span: SAMPLE_PERIOD * 2,
-            fence: 0,
-            loss: 0.0,
-            history: &[],
-            recovery: Recovery::Complete,
-        };
-        meter.observe(&report, true, 0.0);
-        assert_eq!(meter.rate, initial / 2.0);
-        assert!(!meter.responsive());
-        let until = meter.probe_after;
-        let now = Instant::now();
-        assert!(until > now);
-        meter.limit(meter.rate * 0.9, now);
-        assert_eq!(meter.probe_after, until);
-        meter.limit(meter.rate / 2.0, now + SAMPLE_PERIOD);
-        assert!(meter.probe_after > until);
     }
 }

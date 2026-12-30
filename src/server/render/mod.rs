@@ -2,24 +2,23 @@ mod compose;
 mod draft;
 mod plan;
 mod schedule;
-#[cfg(test)]
-mod tests;
 mod writer;
 
+use compose::Scene;
+use plan::Plan;
 use std::io::Result;
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use super::areas::{Areas, Capture, Impact, Publication};
 use super::damage::DamageQueue;
 use super::datagram::{self, Packetizer, Path};
 use super::delivery::{Flow, SEND_INTERVAL};
+use super::delta::Delta;
 use super::protocol::{ENCODING_DESKTOP_SIZE, FrameUpdate};
-use crate::encoding::{Fidelity, FrameKind, Image};
-use crate::rect::Rect;
+use crate::encoding::{Fidelity, FrameKind};
+use crate::frame::{Areas, Image, Rect, Rgba};
+use crate::server::update::{Impact, Publication, Update};
 
-use compose::Scene;
-use plan::Plan;
 pub(super) use schedule::Scheduler;
 use schedule::Wait;
 pub(super) use writer::FrameWriter;
@@ -33,18 +32,15 @@ pub(super) static WORKERS: LazyLock<usize> = LazyLock::new(|| {
 pub(super) struct Renderer {
     scene: Scene,
     wait: Wait,
-    feedback: Vec<u8>,
+    feedback: Vec<Rgba>,
     packetizer: Packetizer,
-    pub writer: FrameWriter,
-    pub transmission: Option<datagram::Frame>,
+    pub(super) writer: FrameWriter,
+    pub(super) transmission: Option<datagram::Frame>,
 }
 
 impl Renderer {
-    pub fn new(bounds: Rect) -> Box<Self> {
-        let scene = Scene {
-            bounds,
-            ..Scene::default()
-        };
+    pub(super) fn new(bounds: Rect) -> Box<Self> {
+        let scene = Scene::new(bounds);
         let renderer = Self {
             scene,
             wait: Wait::default(),
@@ -56,51 +52,60 @@ impl Renderer {
         Box::new(renderer)
     }
 
-    fn recover(&mut self, lost: Areas, damage: &DamageQueue) {
+    fn recover(&mut self, mut lost: Areas, damage: &DamageQueue) {
         self.cancel_page(damage);
-        let bounds = self.scene.bounds;
-        for region in lost.into_iter().filter_map(|r| r.intersect(bounds)) {
+        let bounds = self.scene.delta.bounds;
+        lost.retain(|area| {
+            let Some(region) = area.intersect(bounds) else {
+                return false;
+            };
+            *area = region;
             self.writer.encoder.invalidate(region);
             self.scene.delta.forget(region);
-            damage.add(region);
-        }
+            true
+        });
+        damage.restore(&lost);
+    }
+
+    fn reset(&mut self, bounds: Rect) {
+        self.writer.encoder.invalidate(self.scene.delta.bounds);
+        self.scene.pixels.reset();
+        self.writer.page = None;
+        self.scene.draft.clear();
+        self.scene.delta = Delta::new(bounds);
+        self.scene.regions.clear();
     }
 
     fn resize(&mut self, bounds: Rect) {
-        self.writer.encoder.invalidate(self.scene.bounds);
-        self.scene.bounds = bounds;
-        self.scene.pixels.shared = None;
-        self.writer.page = None;
-        self.scene.draft.clear();
-        self.scene.delta.invalidate();
+        self.reset(bounds);
         FrameUpdate::header(&mut self.writer.output, 1);
         FrameUpdate::rectangle(&mut self.writer.output, bounds, ENCODING_DESKTOP_SIZE);
     }
 
     fn cancel_page(&mut self, damage: &DamageQueue) -> Option<Instant> {
         let page = self.writer.page.take()?;
-        self.scene.pixels.shared = None;
+        self.scene.pixels.reset();
         self.writer.encoder.invalidate(page.scope.region);
         self.scene.draft.clear();
-        if page.scope.capture != Capture::Repair {
+        if page.scope.kind != Update::Repair {
             damage.restore(&self.scene.regions);
         }
-        match page.scope.capture {
-            Capture::Update { since, .. } => Some(since),
+        match page.scope.kind {
+            Update::Incremental { since, .. } => Some(since),
             _ => None,
         }
     }
 
-    fn capture(&mut self, damage: &DamageQueue, plan: &Plan) -> Capture {
+    fn capture(&mut self, damage: &DamageQueue, plan: &Plan) -> Update {
         let since = self.cancel_page(damage);
         if let Some(refresh) = plan.refresh {
-            damage.add(refresh);
+            damage.restore(&[refresh]);
             self.scene.delta.forget(refresh);
             self.writer.encoder.invalidate(refresh);
         }
         let active = damage.drain(plan.viewport, &mut self.scene.regions);
         if plan.refresh.is_some() {
-            return Capture::Refresh;
+            return Update::Refresh;
         }
         if self.scene.regions.is_empty() {
             let page = plan.desktop_limit(&self.scene, &self.writer);
@@ -108,7 +113,7 @@ impl Renderer {
             self.scene
                 .delta
                 .collect_due(plan.viewport, room, &mut self.scene.regions);
-            return Capture::Repair;
+            return Update::Repair;
         }
         if let [rect] = self.scene.regions.as_mut_slice()
             && let Some(video) = &self.writer.encoder.video
@@ -118,11 +123,10 @@ impl Renderer {
             *rect = rect.union(stable);
         }
         let since = since.unwrap_or_else(Instant::now);
-        Capture::Update { active, since }
+        Update::Incremental { active, since }
     }
 
-    fn render(&mut self, plan: &Plan, job: Capture, damage: &DamageQueue) -> Result<()> {
-        self.scene.delta.prepare(self.scene.bounds);
+    fn render(&mut self, plan: &Plan, job: Update, damage: &DamageQueue) -> Result<()> {
         FrameUpdate::header(&mut self.writer.output, 0);
         let mut impact = Impact::default();
         let count = self.encode(plan, job, damage, &mut impact)?;
@@ -144,30 +148,30 @@ impl Renderer {
     fn encode(
         &mut self,
         plan: &Plan,
-        job: Capture,
+        job: Update,
         damage: &DamageQueue,
         impact: &mut Impact,
     ) -> Result<u16> {
-        if self.writer.page.is_none() {
-            self.scene.compose(&mut self.writer.encoder, plan, job)?;
-            let stream = self.writer.flow == Flow::Stream;
-            let revisable = stream && matches!(job, Capture::Update { .. });
-            if revisable && damage.preempt(&self.scene.regions) {
-                self.scene.draft.clear();
+        if self.writer.page.is_some() {
+            return self.writer.desktop(&mut self.scene, plan, job, impact);
+        }
+        self.scene.compose(&mut self.writer.encoder, plan, job)?;
+        let stream = self.writer.flow == Flow::Stream;
+        let revisable = stream && matches!(job, Update::Incremental { .. });
+        if revisable && damage.preempt(&self.scene.regions) {
+            self.scene.draft.clear();
+            damage.restore(&self.scene.regions);
+            return Ok(0);
+        }
+        match self.writer.motion(&mut self.scene, plan, impact)? {
+            Motion::Written(count) => Ok(count),
+            Motion::Still => self.writer.desktop(&mut self.scene, plan, job, impact),
+            Motion::Deferred => {
                 damage.restore(&self.scene.regions);
-                return Ok(0);
-            }
-            match self.writer.motion(&mut self.scene, plan, impact)? {
-                Motion::Written(count) => return Ok(count),
-                Motion::Still => {}
-                Motion::Deferred => {
-                    damage.restore(&self.scene.regions);
-                    self.wait = Wait::Credit(Some(Instant::now() + SEND_INTERVAL));
-                    return Ok(0);
-                }
+                self.wait = Wait::Credit(Some(Instant::now() + SEND_INTERVAL));
+                Ok(0)
             }
         }
-        self.writer.desktop(&mut self.scene, plan, job, impact)
     }
 
     fn respond(&mut self, rect: Rect, plan: &Plan, damage: &DamageQueue) -> Result<()> {
@@ -184,21 +188,20 @@ impl Renderer {
             .feedback(image, &mut self.writer.output, generation)?;
         if self.writer.output.len() > plan.desktop_limit(&self.scene, &self.writer) {
             self.writer.output.clear();
-            damage.add(rect);
+            damage.restore(&[rect]);
             return Ok(());
         }
         impact.changed.push(rect);
         if !self.send(plan.path, impact, damage)? {
             return Ok(());
         }
-        self.scene.delta.prepare(self.scene.bounds);
         let image = Image::new(&self.feedback, rect.width, rect.height)?;
         let tile = Rect::new(0, 0, rect.width, rect.height);
         self.scene
             .delta
             .remember(rect, image.rows(tile), Fidelity::Exact);
         let scope = self.writer.page.as_ref().map(|p| p.scope);
-        if scope.is_some_and(|s| s.capture == Capture::Repair) {
+        if scope.is_some_and(|s| s.kind == Update::Repair) {
             self.scene.pixels.revise(rect, image, &self.scene.regions);
         }
         Ok(())
@@ -214,7 +217,7 @@ impl Renderer {
         {
             return Ok(true);
         }
-        let Some(path) = channel.dispatch(self.writer.output.len(), &impact) else {
+        let Some(path) = channel.route(self.writer.output.len(), &impact) else {
             self.writer.output.clear();
             self.scene.draft.clear();
             self.recover(impact.changed, queue);

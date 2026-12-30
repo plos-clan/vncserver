@@ -1,9 +1,10 @@
 use std::time::{Duration, Instant};
 
+use super::Path;
 use super::shards::Protection;
 use crate::encoding::{FrameKind, VideoCost};
-use crate::server::areas::{Impact, Prediction, Publication};
 use crate::server::delivery::{Budget, SEND_INTERVAL};
+use crate::server::update::{Impact, Prediction, Publication};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::server) enum Traffic {
@@ -15,23 +16,23 @@ pub(in crate::server) enum Traffic {
 }
 
 pub(super) struct Timing {
-    pub captured: Instant,
-    pub span: Duration,
-    pub expires: Instant,
+    pub(super) captured: Instant,
+    pub(super) span: Duration,
+    pub(super) expires: Instant,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct LinkClock {
-    pub captured: Instant,
-    pub rate: f64,
-    pub window: Duration,
-    pub burst_rate: f64,
-    pub recovery: Duration,
-    pub processing: Duration,
+    pub(super) captured: Instant,
+    pub(super) rate: f64,
+    pub(super) window: Duration,
+    pub(super) burst_rate: f64,
+    pub(super) recovery: Duration,
+    pub(super) processing: Duration,
 }
 
 impl LinkClock {
-    pub fn transfer(self, bytes: usize, traffic: Traffic) -> (Duration, Duration) {
+    pub(super) fn transfer(self, bytes: usize, traffic: Traffic) -> (Duration, Duration) {
         let capacity = self.rate * self.window.as_secs_f64();
         let burst = match traffic {
             Traffic::Interactive => false,
@@ -51,17 +52,17 @@ impl LinkClock {
         transfer + self.window * 2 + self.recovery
     }
 
-    pub fn plan(self, due: Instant, protection: Protection, ordered: bool) -> Plan {
+    pub(super) fn plan(self, due: Instant, fec: Protection, ordered: bool) -> Plan {
         let queued = due.saturating_duration_since(self.captured);
         let horizon = self.window.saturating_sub(queued).max(SEND_INTERVAL);
         let burst = self.burst_window().saturating_sub(queued);
         let available = self.burst_rate * burst.as_secs_f64();
-        let key_bytes = protection.payload(available as usize, true);
+        let key_bytes = fec.payload(available as usize, true);
         let wire = Budget::from_rate(self.rate, horizon);
-        let page_bytes = protection.payload(wire.burst(), true).min(key_bytes);
+        let page_bytes = fec.payload(wire.burst(), true).min(key_bytes);
         let budget = Budget {
-            bytes: protection.payload(wire.bytes, false).max(1),
-            capacity: protection.payload(wire.capacity, false).max(1),
+            bytes: fec.payload(wire.bytes, false).max(1),
+            capacity: fec.payload(wire.capacity, false).max(1),
         };
         Plan {
             budget,
@@ -70,24 +71,24 @@ impl LinkClock {
             page_bytes,
             clock: self,
             queued,
-            protection,
+            protection: fec,
         }
     }
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::server) struct Plan {
-    pub budget: Budget,
-    pub key_bytes: usize,
-    pub page_bytes: usize,
-    pub ordered: bool,
+    pub(in crate::server) budget: Budget,
+    pub(in crate::server) key_bytes: usize,
+    pub(in crate::server) page_bytes: usize,
+    pub(in crate::server) ordered: bool,
     clock: LinkClock,
     queued: Duration,
     pub(super) protection: Protection,
 }
 
 impl Plan {
-    pub fn completion(self, bytes: usize, work: Duration) -> Duration {
+    pub(in crate::server) fn completion(self, bytes: usize, work: Duration) -> Duration {
         if bytes == 0 {
             return work.max(self.queued);
         }
@@ -110,7 +111,7 @@ impl Plan {
         arrival < timing.expires
     }
 
-    pub fn admits(self, cost: VideoCost, headers: usize) -> bool {
+    pub(in crate::server) fn admits(self, cost: VideoCost, headers: usize) -> bool {
         if self.ordered {
             return true;
         }
@@ -127,12 +128,12 @@ impl Plan {
         self.fits(cost.bytes + headers, ready, &impact)
     }
 
-    pub fn dispatch(self, bytes: usize, impact: &Impact) -> Option<super::Path> {
-        if self.fits(bytes, Instant::now(), impact) {
-            return Some(super::Path::Media(self));
+    pub(in crate::server) fn route(self, bytes: usize, frame: &Impact) -> Option<Path> {
+        if self.fits(bytes, Instant::now(), frame) {
+            return Some(Path::Media(self));
         }
-        if self.ordered && impact.video.is_some() {
-            return Some(super::Path::Ordered);
+        if self.ordered && frame.video.is_some() {
+            return Some(Path::Ordered);
         }
         None
     }
@@ -167,19 +168,19 @@ impl Plan {
 
 #[derive(Clone, Copy)]
 pub(super) struct Pacing {
-    pub start: Instant,
-    pub spacing: Duration,
+    pub(super) start: Instant,
+    pub(super) spacing: Duration,
 }
 
 impl Pacing {
-    pub const BURST: usize = 2;
+    pub(super) const BURST: usize = 2;
 
-    pub fn completion(self, count: usize) -> Instant {
+    pub(super) fn completion(self, count: usize) -> Instant {
         let intervals = count.saturating_sub(Self::BURST);
         self.start + self.spacing * intervals as u32
     }
 
-    pub fn ready(self, now: Instant, count: usize) -> usize {
+    pub(super) fn ready(self, now: Instant, count: usize) -> usize {
         if now < self.start {
             return 0;
         }

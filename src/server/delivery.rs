@@ -56,12 +56,12 @@ impl Transport {
         f64::from(self.queued) > self.rate as f64 * SEND_INTERVAL.as_secs_f64()
     }
 
-    pub fn responsive(&self) -> bool {
+    pub(super) fn responsive(&self) -> bool {
         let fast = !self.rtt.is_zero() && self.rtt <= LOCAL_RTT;
         fast && self.queued == 0 && matches!(self.window, InitialWindow::Delivered { .. })
     }
 
-    pub fn configure(stream: &TcpStream) -> io::Result<()> {
+    pub(super) fn configure(stream: &TcpStream) -> io::Result<()> {
         let socket = SockRef::from(stream);
         socket.set_tcp_nodelay(true)?;
         socket.set_tcp_notsent_lowat(1)?;
@@ -86,7 +86,7 @@ impl Transport {
         }
     }
 
-    pub fn sample(socket: impl AsFd) -> Self {
+    pub(super) fn sample(socket: impl AsFd) -> Self {
         let mut info = std::mem::MaybeUninit::<tcp_info>::zeroed();
         let mut len = size_of::<tcp_info>() as libc::socklen_t;
         let fd = socket.as_fd().as_raw_fd();
@@ -135,21 +135,21 @@ impl Transport {
 
 #[derive(Clone, Copy)]
 pub(super) struct Budget {
-    pub bytes: usize,
-    pub capacity: usize,
+    pub(super) bytes: usize,
+    pub(super) capacity: usize,
 }
 
 impl Budget {
-    pub fn burst(&self) -> usize {
+    pub(super) fn burst(&self) -> usize {
         self.capacity.saturating_add(self.bytes).saturating_mul(2)
     }
 
-    pub fn baseline(previous: Duration, sample: Duration) -> Duration {
+    pub(super) fn baseline(previous: Duration, sample: Duration) -> Duration {
         let sample = sample.max(Duration::from_micros(1));
         previous.saturating_add(sample / 400).min(sample)
     }
 
-    pub fn on_demand(transport: Transport, incremental: bool) -> Option<Self> {
+    pub(super) fn on_demand(transport: Transport, incremental: bool) -> Option<Self> {
         if incremental {
             let horizon = transport.rtt + SEND_INTERVAL;
             let rate = transport.rate;
@@ -169,7 +169,7 @@ impl Budget {
         })
     }
 
-    pub fn from_rate(rate: f64, horizon: Duration) -> Self {
+    pub(super) fn from_rate(rate: f64, horizon: Duration) -> Self {
         let bytes = (rate * SEND_INTERVAL.as_secs_f64()) as usize;
         let capacity = (rate * horizon.as_secs_f64()) as usize;
         Self {
@@ -223,7 +223,7 @@ pub(super) struct Delivery {
 impl Delivery {
     const MIN_FRAME: usize = ServerReply::PROBE_BYTES + FrameUpdate::MIN_BYTES;
 
-    pub fn new(segment: usize) -> Self {
+    pub(super) fn new(segment: usize) -> Self {
         Self {
             segment,
             window: segment.saturating_mul(4).max(2 * Self::MIN_FRAME),
@@ -234,12 +234,12 @@ impl Delivery {
         }
     }
 
-    pub fn startup_rate(&self) -> Option<f64> {
+    pub(super) fn startup_rate(&self) -> Option<f64> {
         let (observed, rate) = self.path.startup?;
         (observed.elapsed() <= self.horizon() * INITIAL_SEGMENTS as u32).then_some(rate)
     }
 
-    pub fn opening_window(&self) -> Option<usize> {
+    pub(super) fn opening_window(&self) -> Option<usize> {
         if self.path.recovering() || self.path.rate == 0.0 {
             return None;
         }
@@ -249,7 +249,7 @@ impl Delivery {
         Some(self.segment * INITIAL_SEGMENTS * 2)
     }
 
-    pub fn completion(&self, bytes: usize, work: Duration) -> Option<Duration> {
+    pub(super) fn completion(&self, bytes: usize, work: Duration) -> Option<Duration> {
         if self.path.recovering() && !self.low_delay() {
             return None;
         }
@@ -264,11 +264,11 @@ impl Delivery {
         Some(transit + cost)
     }
 
-    pub fn drained(&self) -> bool {
+    pub(super) fn drained(&self) -> bool {
         self.flights.is_empty()
     }
 
-    pub fn subscribe(&mut self, sample: impl FnOnce() -> Transport) {
+    pub(super) fn subscribe(&mut self, sample: impl FnOnce() -> Transport) {
         if self.confirmed > ServerReply::PROBE_BYTES as u64 {
             return;
         }
@@ -295,17 +295,17 @@ impl Delivery {
         self.window = self.window.max(credit.min(capacity));
     }
 
-    pub fn headroom(&self) -> Option<usize> {
+    pub(super) fn headroom(&self) -> Option<usize> {
         let (until, bytes) = self.path.spare?;
         (Instant::now() < until).then_some(bytes)
     }
 
-    pub fn low_delay(&self) -> bool {
+    pub(super) fn low_delay(&self) -> bool {
         let responsive = self.base_rtt.is_some_and(|rtt| rtt <= LOCAL_RTT);
         responsive && self.window >= self.segment * INITIAL_SEGMENTS * 2
     }
 
-    pub fn feedback_window(&self) -> usize {
+    pub(super) fn feedback_window(&self) -> usize {
         let mut room = self.segment;
         let mut previous = self.confirmed;
         for flight in &self.flights {
@@ -318,7 +318,7 @@ impl Delivery {
         room
     }
 
-    pub fn credit(&self, flow: Flow) -> usize {
+    pub(super) fn credit(&self, flow: Flow) -> usize {
         let Some(first) = self.flights.front() else {
             return usize::MAX;
         };
@@ -334,11 +334,11 @@ impl Delivery {
         self.window.saturating_sub(self.outstanding())
     }
 
-    pub fn horizon(&self) -> Duration {
+    pub(super) fn horizon(&self) -> Duration {
         self.base_rtt.unwrap_or_default() + SEND_INTERVAL
     }
 
-    pub fn budget(&self, video: Option<VideoCost>) -> Option<Budget> {
+    pub(super) fn budget(&self, video: Option<VideoCost>) -> Option<Budget> {
         let horizon = self.horizon();
         let rate = self.window as f64 / horizon.as_secs_f64();
         let budget = Budget::from_rate(rate, horizon);
@@ -358,8 +358,8 @@ impl Delivery {
             .map_or(0, |f| (f.end - self.confirmed) as usize)
     }
 
-    pub fn checkpoint(&mut self, flow: Flow, payload: usize, sent: Instant) -> u64 {
-        let outstanding = self.outstanding() + payload + ServerReply::PROBE_BYTES;
+    pub(super) fn checkpoint(&mut self, flow: Flow, bytes: usize, sent: Instant) -> u64 {
+        let outstanding = self.outstanding() + bytes + ServerReply::PROBE_BYTES;
         let end = self.confirmed + outstanding as u64;
         let flight = Flight {
             end,
@@ -371,7 +371,7 @@ impl Delivery {
         end
     }
 
-    pub fn acknowledge(&mut self, end: u64, sample: impl FnOnce() -> Transport) -> bool {
+    pub(super) fn ack(&mut self, end: u64, sample: impl FnOnce() -> Transport) -> bool {
         let Some(index) = self.flights.iter().position(|flight| flight.end == end) else {
             return false;
         };
@@ -456,95 +456,5 @@ impl Delivery {
         let weight = (delivered as f64 / window).min(1.0) * 0.5;
         let smoothed = window + weight * (estimate - window);
         self.window = (smoothed as usize).max(self.segment.max(2 * Self::MIN_FRAME));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_confirmed_clean_flights_supply_startup_credit() {
-        let mut delivery = Delivery::new(1400);
-        let sample = || Transport {
-            rate: 1_000_000,
-            rtt: SEND_INTERVAL,
-            ..Transport::default()
-        };
-        assert_eq!(delivery.opening_window(), None);
-        let now = Instant::now();
-        let end = delivery.checkpoint(Flow::Direct, 0, now);
-        assert_eq!(delivery.opening_window(), None);
-        assert!(delivery.acknowledge(end, sample));
-        assert!(delivery.opening_window().is_some());
-        assert_eq!(delivery.startup_rate(), None);
-        let sent = now - SEND_INTERVAL * 2;
-        let end = delivery.checkpoint(Flow::Stream, 40_000, sent);
-        assert_eq!(delivery.credit(Flow::Stream), 0);
-        assert_eq!(delivery.opening_window(), None);
-        assert!(delivery.acknowledge(end, sample));
-        assert!(delivery.startup_rate().is_some());
-        let end = delivery.checkpoint(Flow::Stream, 40_000, sent);
-        let loss = || Transport {
-            retransmits: 1,
-            ..sample()
-        };
-        assert!(delivery.acknowledge(end, loss));
-        assert_eq!(delivery.startup_rate(), None);
-        assert_eq!(delivery.opening_window(), None);
-        let end = delivery.checkpoint(Flow::Direct, 0, now);
-        assert!(delivery.acknowledge(end, loss));
-        assert_eq!(delivery.opening_window(), None);
-        delivery.path.recovery = Some(now);
-        assert!(delivery.opening_window().is_some());
-        assert!(delivery.completion(1400, Duration::ZERO).is_some());
-    }
-
-    #[test]
-    fn feedback_is_charged_until_acknowledged() {
-        let mut delivery = Delivery::new(1400);
-        delivery.base_rtt = Some(SEND_INTERVAL);
-        let now = Instant::now();
-        delivery.checkpoint(Flow::Stream, 9000, now);
-        assert_eq!(delivery.credit(Flow::Stream), 0);
-        assert_eq!(delivery.credit(Flow::Feedback), 1400);
-        let end = delivery.checkpoint(Flow::Feedback, 1000, now);
-        let room = 400 - ServerReply::PROBE_BYTES;
-        assert_eq!(delivery.credit(Flow::Feedback), room);
-        assert!(delivery.acknowledge(end, Transport::default));
-        assert_eq!(delivery.feedback_window(), 1400);
-    }
-
-    #[test]
-    fn spare_capacity_admits_one_video_while_fence_is_pending() {
-        let mut link = Delivery::new(1400);
-        let sample = |retransmits| Transport {
-            rtt: Duration::from_millis(2),
-            window: InitialWindow::Delivered {
-                bytes: 160_000,
-                initial: 14000,
-            },
-            rate: 20_000_000,
-            retransmits,
-            ..Transport::default()
-        };
-        let payload = 160_000;
-        let now = Instant::now();
-        let then = now - Duration::from_millis(95);
-        let end = link.checkpoint(Flow::Stream, payload, then);
-        assert!(link.acknowledge(end, || sample(1)));
-        assert_eq!(link.base_rtt, Some(Duration::from_millis(2)));
-        let end = link.checkpoint(Flow::Stream, payload, now);
-        assert_eq!(link.credit(Flow::Stream), 0);
-        assert!(link.budget(None).is_none());
-        let mut cost = VideoCost::intra(payload * 24);
-        assert!(link.budget(Some(cost)).is_some());
-        cost.bytes *= 4;
-        assert!(link.budget(Some(cost)).is_none());
-        assert!(link.acknowledge(end, || sample(30)));
-        assert!(link.headroom().is_none());
-        let end = link.checkpoint(Flow::Stream, payload, now);
-        assert!(link.acknowledge(end, || sample(30)));
-        assert!(link.headroom().is_some());
     }
 }

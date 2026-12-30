@@ -1,6 +1,6 @@
+use smallvec::SmallVec;
 use std::time::Instant;
 
-use wayland_client::QueueHandle;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 pub(super) use wayland_protocols_wlr::virtual_pointer::v1::client::{
@@ -8,59 +8,31 @@ pub(super) use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
-use crate::capture::Capture;
+use super::Queue;
+use crate::server::PointerEvent;
 
-#[derive(Clone, Copy)]
-pub struct PointerEvent {
-    client_id: usize,
-    position: [u16; 2],
-    button_mask: u8,
-}
-
-impl PointerEvent {
-    pub fn new(client_id: usize, position: [u16; 2], button_mask: u8) -> Self {
-        Self {
-            client_id,
-            position,
-            button_mask,
-        }
-    }
-}
-
-pub enum PointerInput {
-    Sample(PointerEvent),
-    Disconnect(usize),
-}
-
-pub struct Pointer {
+pub(super) struct Pointer {
     pointer: ZwlrVirtualPointerV1,
-    last: Option<PointerEvent>,
+    position: Option<[u16; 2]>,
+    held: SmallVec<[(usize, u8); 2]>,
     start: Instant,
 }
 
 impl Pointer {
-    const WHEEL: u8 = 0b0111_1000;
-
-    pub fn for_output(
-        manager: &PointerManager,
-        output: &WlOutput,
-        queue: &QueueHandle<Capture>,
-    ) -> Self {
+    pub(super) fn new(manager: &PointerManager, output: &WlOutput, qh: &Queue) -> Self {
         let output = Some(output);
-        let pointer = manager.create_virtual_pointer_with_output(None, output, queue, ());
+        let pointer = manager.create_virtual_pointer_with_output(None, output, qh, ());
         Self {
             pointer,
-            last: None,
+            position: None,
+            held: SmallVec::new(),
             start: Instant::now(),
         }
     }
 
-    pub fn handle(&mut self, event: PointerEvent, size: [u16; 2]) {
-        let last = self.last.replace(event);
-        let moved = last.map(|last| last.position) != Some(event.position);
-        let changed = last.map_or(0, |last| last.button_mask) ^ event.button_mask;
-        let scroll = changed & !event.button_mask & Self::WHEEL;
-        let buttons = changed & !Self::WHEEL;
+    pub(super) fn handle(&mut self, event: PointerEvent, size: [u16; 2]) {
+        let moved = self.position.replace(event.position) != Some(event.position);
+        let (buttons, scroll) = self.transition(event.client_id, event.button_mask);
         if !moved && buttons == 0 && scroll == 0 {
             return;
         }
@@ -100,20 +72,41 @@ impl Pointer {
         }
     }
 
-    pub fn disconnect(&mut self, client_id: usize) {
-        if self.last.is_some_and(|last| last.client_id == client_id) {
-            self.release();
-        }
+    fn held_mask(&self) -> u8 {
+        let held = self.held.iter().fold(0, |mask, &(_, bits)| mask | bits);
+        held & !PointerEvent::WHEEL
     }
 
-    fn release(&mut self) {
-        let Some(last) = self.last.take() else { return };
-        let buttons = last.button_mask & !Self::WHEEL;
-        if buttons != 0 {
-            let time = self.start.elapsed().as_millis() as u32;
-            self.set_buttons(time, 0, buttons);
-            self.pointer.frame();
+    fn transition(&mut self, client: usize, mask: u8) -> (u8, u8) {
+        let index = self.held.iter().position(|&(id, _)| id == client);
+        let previous = index.map_or(0, |i| self.held[i].1);
+        if previous == mask {
+            return (0, 0);
         }
+        if let Some(index) = index {
+            self.held.swap_remove(index);
+        }
+        let buttons = (previous ^ mask) & !PointerEvent::WHEEL & !self.held_mask();
+        let scroll = mask & !previous & PointerEvent::WHEEL;
+        if mask != 0 {
+            self.held.push((client, mask));
+        }
+        (buttons, scroll)
+    }
+
+    pub(super) fn disconnect(&mut self, client: usize) {
+        self.position = None;
+        let (buttons, _) = self.transition(client, 0);
+        self.release(buttons);
+    }
+
+    fn release(&self, buttons: u8) {
+        if buttons == 0 {
+            return;
+        }
+        let time = self.start.elapsed().as_millis() as u32;
+        self.set_buttons(time, 0, buttons);
+        self.pointer.frame();
     }
 
     fn set_buttons(&self, time: u32, mask: u8, diff: u8) {
@@ -133,7 +126,7 @@ impl Pointer {
 
 impl Drop for Pointer {
     fn drop(&mut self) {
-        self.release();
+        self.release(self.held_mask());
         self.pointer.destroy();
     }
 }

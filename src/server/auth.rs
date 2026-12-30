@@ -3,12 +3,12 @@ use des::cipher::{BlockCipherEncrypt, KeyInit};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub(crate) struct VncAuth {
+pub(super) struct VncAuth {
     cipher: Des,
 }
 
 impl VncAuth {
-    pub fn new(password: &str) -> Self {
+    pub(super) fn new(password: &str) -> Self {
         let mut key = [0; 8];
         for (target, source) in key.iter_mut().zip(password.bytes()) {
             *target = source.reverse_bits();
@@ -18,7 +18,7 @@ impl VncAuth {
         }
     }
 
-    pub async fn authenticate(
+    pub(super) async fn authenticate(
         &self,
         stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     ) -> io::Result<bool> {

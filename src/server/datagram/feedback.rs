@@ -26,17 +26,17 @@ pub(super) enum Recovery<'a> {
 }
 
 pub(super) struct Report<'a> {
-    pub ack: u64,
-    pub delay: Duration,
-    pub span: Duration,
-    pub fence: u64,
-    pub loss: f64,
-    pub history: &'a [u8],
-    pub recovery: Recovery<'a>,
+    pub(super) ack: u64,
+    pub(super) delay: Duration,
+    pub(super) span: Duration,
+    pub(super) fence: u64,
+    pub(super) loss: f64,
+    pub(super) history: &'a [u8],
+    pub(super) recovery: Recovery<'a>,
 }
 
 impl<'a> Report<'a> {
-    pub fn read(mut data: &'a [u8]) -> Option<Self> {
+    pub(super) fn read(mut data: &'a [u8]) -> Option<Self> {
         if data.len() < 35 {
             return None;
         }

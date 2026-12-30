@@ -1,4 +1,5 @@
 use std::time::{Duration, Instant};
+use yuv::YuvRange;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FrameKind {
@@ -9,13 +10,13 @@ pub(crate) enum FrameKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VideoCost {
-    pub bytes: usize,
-    pub work: Duration,
-    pub kind: FrameKind,
+    pub(crate) bytes: usize,
+    pub(crate) work: Duration,
+    pub(crate) kind: FrameKind,
 }
 
 impl VideoCost {
-    pub fn intra(area: usize) -> Self {
+    pub(crate) fn intra(area: usize) -> Self {
         Self {
             bytes: area.div_ceil(24),
             work: Duration::ZERO,
@@ -23,7 +24,7 @@ impl VideoCost {
         }
     }
 
-    pub fn combine(self, other: Self) -> Self {
+    pub(crate) fn combine(self, other: Self) -> Self {
         Self {
             bytes: self.bytes + other.bytes,
             work: self.work + other.work,
@@ -34,13 +35,24 @@ impl VideoCost {
 
 #[derive(Clone, Copy)]
 pub(crate) struct VideoBudget {
-    pub target: usize,
-    pub intra: usize,
-    pub threads: u16,
+    pub(crate) target: usize,
+    pub(crate) intra: usize,
+    pub(crate) threads: u16,
 }
 
 impl VideoBudget {
-    pub fn parallelism(area: usize, available: usize) -> u16 {
+    pub(super) fn range(self, estimate: usize) -> YuvRange {
+        const LIMITED_LUMA: usize = 235 - 16;
+        let room = self.target.min(self.intra);
+        let required = estimate.saturating_mul(usize::from(u8::MAX));
+        if required.div_ceil(LIMITED_LUMA) <= room {
+            YuvRange::Full
+        } else {
+            YuvRange::Limited
+        }
+    }
+
+    pub(crate) fn parallelism(area: usize, available: usize) -> u16 {
         let threads = area.div_ceil(1 << 21).clamp(1, 4);
         threads.min(available) as u16
     }
@@ -57,14 +69,14 @@ pub(super) struct History {
     intra: Sample,
     near: Sample,
     distant: Sample,
-    pub interval: Duration,
-    pub captured: Option<Instant>,
+    pub(super) interval: Duration,
+    pub(super) captured: Option<Instant>,
 }
 
 impl History {
     const NEAR: Duration = Duration::from_millis(100);
 
-    pub fn estimate(&self, area: usize, density: f64, active: bool) -> VideoCost {
+    pub(super) fn estimate(&self, area: usize, density: f64, active: bool) -> VideoCost {
         let mut cost = VideoCost::intra(area);
         cost.bytes = cost.bytes.max(self.intra.bytes);
         cost.work = self.intra.work;
@@ -84,7 +96,7 @@ impl History {
         cost
     }
 
-    pub fn record(&mut self, start: Instant, bytes: usize, key: bool) {
+    pub(super) fn record(&mut self, start: Instant, bytes: usize, key: bool) {
         let last = self.captured.replace(start);
         let gap = last.map(|at| start.duration_since(at));
         if let Some(interval) = gap {
