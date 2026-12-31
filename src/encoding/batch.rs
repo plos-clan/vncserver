@@ -165,7 +165,8 @@ impl<'a> Batch<'a> {
         if room < self.encoder.minimum_batch() {
             return None;
         }
-        let (width, height) = self.encoder.options.tile_size(tile, room);
+        let available = room.min(self.encoder.tile_limit());
+        let (width, height) = self.encoder.options.tile_size(tile, available);
         let head = Rect {
             width,
             height,
@@ -219,13 +220,14 @@ impl<'a> Batch<'a> {
         output: &mut BytesMut,
     ) -> io::Result<Encoded> {
         let start = output.len();
-        let room = self.plan.limit.saturating_sub(start);
+        let tile = self.encoder.tile_limit().saturating_sub(8);
+        let room = self.plan.limit.saturating_sub(start).min(tile);
         let format = self.encoder.format;
         let region = ImageRegion { image, rect };
         if self.encoder.options.primary == Still::Raw {
             return Ok(format.raw(region, room, output));
         }
-        let result = self.compress(region, surface, output)?;
+        let result = self.compress(region, surface, room, output)?;
         if !matches!(result, Encoded::Written(_)) {
             output.truncate(start);
             return Ok(result);
@@ -234,7 +236,7 @@ impl<'a> Batch<'a> {
             let bytes = output.len() - start;
             self.encoder.density.sample(surface, rect.area(), bytes);
         }
-        if output.len() <= self.plan.limit {
+        if output.len() - start <= room {
             return Ok(result);
         }
         output.truncate(start);
@@ -249,6 +251,7 @@ impl<'a> Batch<'a> {
         &mut self,
         source: ImageRegion<'_>,
         surface: Surface,
+        room: usize,
         output: &mut BytesMut,
     ) -> io::Result<Encoded> {
         let exact = Encoded::Written(Fidelity::Exact);
@@ -267,7 +270,7 @@ impl<'a> Batch<'a> {
             return Ok(exact);
         }
         let effort = self.plan.effort(surface);
-        let room = self.plan.limit.saturating_sub(output.len() + 8);
+        let room = room.saturating_sub(8);
         let limit = if tight {
             room.min(source.rect.area().div_ceil(8) + 64)
         } else {

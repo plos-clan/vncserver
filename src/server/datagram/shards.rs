@@ -3,10 +3,9 @@ use std::io;
 use bytes::{BufMut, BytesMut};
 use reed_solomon_simd::ReedSolomonEncoder;
 
-use super::pacing::Timing;
-use super::{BODY, Peer, Plan};
+use super::pacing::{Shipment, Timing};
+use super::{BODY, Peer};
 use crate::encoding::{Level, ZstdFrame};
-use crate::server::delivery::Flow;
 use crate::server::update::Impact;
 
 const HEADER: usize = 26;
@@ -61,7 +60,7 @@ impl Protection {
 
     pub(super) fn payload(self, wire: usize, key: bool) -> usize {
         let packet = FRAGMENT + self.overhead;
-        let slots = wire / packet;
+        let slots = (wire / packet).min(usize::from(u16::MAX));
         let mut low = 0;
         let mut high = slots + 1;
         while high - low > 1 {
@@ -73,6 +72,9 @@ impl Protection {
             }
         }
         let shards = high + self.redundancy(high, key);
+        if shards > usize::from(u16::MAX) {
+            return low * FRAGMENT;
+        }
         let width = (wire / shards).saturating_sub(self.overhead) & !1;
         (low * FRAGMENT).max(high * width)
     }
@@ -102,18 +104,23 @@ pub(in crate::server) struct Packetizer {
 impl Packetizer {
     pub(in crate::server) fn split(
         &mut self,
-        plan: Plan,
+        shipment: Shipment<'_>,
         impact: Impact,
         data: &mut BytesMut,
-        flow: Flow,
     ) -> io::Result<Frame> {
-        let mut layout = plan.protection.layout(data.len(), impact.protected());
-        if impact.reads.len() > 1 && impact.video.is_none() {
+        let original = data.len();
+        let Shipment {
+            plan,
+            mut layout,
+            mut timing,
+        } = shipment;
+        if impact.reads.len() > 1 && impact.replayable() {
             self.packed.clear();
             self.compressor.write(data, Level::Fast, &mut self.packed)?;
-            let packed = plan.protection.layout(self.packed.len(), true);
+            let packed = plan.link.protection.layout(self.packed.len(), true);
             if self.packed.len() < data.len() && packed.wire_bytes < layout.wire_bytes {
                 std::mem::swap(data, &mut self.packed);
+                timing = plan.timing(&packed, &impact);
                 layout = packed;
             }
         }
@@ -137,14 +144,13 @@ impl Packetizer {
             self.protect(data, parity, width)
                 .map_err(io::Error::other)?;
         }
-        let timing = plan.timing(layout.wire_bytes, &impact);
         let frame = Frame {
             impact,
+            original,
             timing,
             shards: std::mem::take(data),
             length,
             layout,
-            flow,
         };
         Ok(frame)
     }
@@ -175,7 +181,7 @@ impl Packetizer {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 #[repr(u8)]
 pub(super) enum Order {
     Sequential,
@@ -183,19 +189,19 @@ pub(super) enum Order {
     Feedback,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Stamp {
+#[derive(Debug, Clone, Copy)]
+pub(in crate::server) struct Stamp {
     pub(super) epoch: u64,
-    pub(super) sequence: u64,
+    pub(in crate::server) sequence: u64,
     pub(super) order: Order,
 }
 
 pub(in crate::server) struct Frame {
     pub(super) impact: Impact,
     pub(super) timing: Timing,
-    pub(super) flow: Flow,
     pub(super) shards: BytesMut,
-    pub(super) length: usize,
+    pub(super) original: usize,
+    pub(in crate::server) length: usize,
     pub(super) layout: Layout,
 }
 

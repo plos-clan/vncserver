@@ -1,7 +1,9 @@
 mod feedback;
+mod flight;
 mod media;
 mod meter;
 mod pacing;
+mod queue;
 mod shards;
 
 use std::collections::HashMap;
@@ -16,9 +18,10 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 pub(super) use feedback::Command;
-pub(super) use media::{Media, Path, Route as DeliveryRoute};
-pub(super) use pacing::{Plan, Traffic};
-pub(super) use shards::{Frame, Packetizer};
+pub(super) use media::{Media, Route as DeliveryRoute};
+pub(super) use pacing::{Channel, Plan, Traffic};
+pub(super) use queue::Interruption;
+pub(super) use shards::{Frame, Packetizer, Stamp};
 
 pub(super) const OFFER_BYTES: usize = 33;
 pub(super) const ENCODING: i32 = i32::from_be_bytes(*b"VDG5");

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use worker::Worker;
 
 use budget::History;
-pub(crate) use budget::{FrameKind, VideoBudget, VideoCost};
+pub(crate) use budget::{FrameKind, Progress, VideoBudget, VideoCost};
 use i420::I420;
 use stream::Stream;
 
@@ -29,9 +29,9 @@ pub(crate) struct VideoFrame<'a> {
 }
 
 pub(crate) enum Picture {
-    Keyframe,
-    Predicted,
+    Ready(FrameKind),
     Oversize,
+    Still,
 }
 
 struct Encoded {
@@ -50,7 +50,7 @@ struct Prepared {
     start: Instant,
     format: I420,
     budget: VideoBudget,
-    fits: bool,
+    estimate: usize,
 }
 
 struct Track {
@@ -78,14 +78,14 @@ impl Track {
             start,
             format,
             budget,
-            fits: estimate <= budget.target,
+            estimate,
         })
     }
 
     fn compress(&mut self, input: Prepared, ceiling: u8) -> Result<Encoded> {
         let stream = match self.stream.as_mut() {
             Some(stream) => {
-                stream.feedback(input.fits)?;
+                stream.adjust(&input, &self.history, ceiling)?;
                 stream
             }
             None => {
@@ -94,8 +94,7 @@ impl Track {
             }
         };
         let packet = stream.encode(&mut self.pixels)?;
-        self.history
-            .record(input.start, packet.bytes, packet.independent);
+        self.history.record(input, &packet);
         Ok(packet)
     }
 }
@@ -154,24 +153,22 @@ impl Video {
     }
 
     pub(crate) fn demand(&self, viewport: Rect) -> Option<VideoCost> {
-        let mut demand: Option<VideoCost> = None;
-        for track in self.tracks.iter().rev() {
-            let Some(at) = track.history.captured else {
-                continue;
-            };
-            if at.elapsed() > Duration::from_secs(1) || track.stream.is_none() {
-                continue;
+        let demand = |track: &Track| {
+            let captured = track.history.captured?;
+            if track.stream.is_none() || captured.elapsed() > History::ACTIVE {
+                return None;
             }
-            let rect = track.rect;
-            let Some(area) = rect.intersect(viewport) else {
-                continue;
-            };
-            if area.area() >= rect.area() / 2 {
-                let cost = track.history.estimate(rect.area(), 1.0, true);
-                demand = Some(demand.map_or(cost, |sum| sum.combine(cost)));
+            let area = track.rect.area();
+            let overlap = track.rect.intersect(viewport)?;
+            if overlap.area() < area / 2 {
+                return None;
             }
-        }
-        demand
+            Some(track.history.estimate(area, 1.0, true))
+        };
+        self.tracks
+            .iter()
+            .filter_map(demand)
+            .reduce(VideoCost::combine)
     }
 
     pub(crate) fn regions(
@@ -204,6 +201,9 @@ impl Video {
     }
 
     fn activate(&mut self, rect: Rect) {
+        if self.tracks.back().is_some_and(|track| track.rect == rect) {
+            return;
+        }
         let slot = self.tracks.iter().rposition(|t| t.rect == rect);
         let track = slot
             .and_then(|i| self.tracks.remove(i))
@@ -245,7 +245,7 @@ impl Video {
         };
         let encoded = self.compress(first, frames, permits, limit);
         let result = encoded.and_then(|picture| {
-            if matches!(picture, Picture::Oversize) {
+            if !matches!(picture, Picture::Ready(_)) {
                 return Ok(picture);
             }
             for track in self.tracks.range(first..) {
@@ -254,7 +254,7 @@ impl Video {
             }
             Ok(picture)
         });
-        if !matches!(result, Ok(Picture::Keyframe | Picture::Predicted)) {
+        if !matches!(result, Ok(Picture::Ready(_))) {
             for track in self.tracks.range_mut(first..) {
                 track.stream = None;
             }
@@ -306,10 +306,11 @@ impl Video {
                 return Ok(Picture::Oversize);
             }
         }
-        if total.independent {
-            Ok(Picture::Keyframe)
+        let kind = if total.independent {
+            FrameKind::Intra
         } else {
-            Ok(Picture::Predicted)
-        }
+            FrameKind::Predicted
+        };
+        Ok(Picture::Ready(kind))
     }
 }

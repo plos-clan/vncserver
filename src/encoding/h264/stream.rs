@@ -6,13 +6,15 @@ use std::ptr::{self, NonNull};
 use std::slice;
 use yuv::YuvRange;
 
+use super::budget::Quantizer;
 use super::i420::I420;
-use super::{Encoded, VideoBudget};
+use super::{Encoded, History, Prepared, VideoBudget};
 
 pub(crate) struct Stream {
     frame: Box<SFrameBSInfo>,
     pub(super) format: I420,
     pub(super) threads: u16,
+    quantizer: Quantizer,
     handle: NonNull<ISVCEncoder>,
 }
 
@@ -25,6 +27,9 @@ impl Drop for Stream {
 }
 
 impl Stream {
+    const FRAME_RATE: usize = 30;
+    const BASELINE_LEVEL_5_2_BITRATE: usize = 240_000 * 1_200;
+
     pub(super) fn new(format: I420, rate: &VideoBudget, max_qp: u8) -> Result<Self> {
         let mut raw = ptr::null_mut();
         let status = unsafe { APILoader::WelsCreateSVCEncoder(&mut raw) };
@@ -35,6 +40,7 @@ impl Stream {
         let mut stream = Self {
             handle,
             format,
+            quantizer: Quantizer::new(format.pitch * format.rows, *rate, max_qp),
             frame: Box::default(),
             threads: rate.threads,
         };
@@ -46,7 +52,7 @@ impl Stream {
         }
         let mut level = WELS_LOG_ERROR;
         stream.option(ENCODER_OPTION_TRACE_LEVEL, &mut level)?;
-        stream.configure(&mut config, rate, max_qp);
+        stream.configure(&mut config, rate);
         let status = unsafe { api.InitializeExt.unwrap()(raw, &config) };
         if status != 0 {
             return Err(Error::other("OpenH264 initialization failed"));
@@ -54,25 +60,16 @@ impl Stream {
         Ok(stream)
     }
 
-    fn configure(&self, config: &mut SEncParamExt, rate: &VideoBudget, ceiling: u8) {
+    fn configure(&self, config: &mut SEncParamExt, rate: &VideoBudget) {
         let width = self.format.pitch as i32;
         let height = self.format.rows as i32;
-        let area = f64::from(width * height);
-        let density = area / rate.target.max(1) as f64;
-        let intra = area / rate.intra.max(1) as f64;
-        let floor = 30.0 + 5.0 * (intra / 12.0).log2();
-        let predicted = 26.0 + 5.0 * (density / 7.0).log2();
-        let minimum = (floor.ceil() as u8).clamp(ceiling - 14, ceiling);
-        let maximum = (predicted.round() as u8).clamp(minimum, ceiling);
+        let bitrate = rate.target.max(1).saturating_mul(8 * Self::FRAME_RATE);
         config.iUsageType = CAMERA_VIDEO_REAL_TIME;
         config.iPicWidth = width;
         config.iPicHeight = height;
-        config.iRCMode = RC_BUFFERBASED_MODE;
-        config.iTargetBitrate =
-            (rate.target.saturating_mul(8 * 30)).clamp(1, i32::MAX as usize) as i32;
-        config.fMaxFrameRate = 30.0;
-        config.iMinQp = minimum.into();
-        config.iMaxQp = maximum.into();
+        config.iRCMode = RC_OFF_MODE;
+        config.iTargetBitrate = bitrate.min(Self::BASELINE_LEVEL_5_2_BITRATE) as i32;
+        config.fMaxFrameRate = Self::FRAME_RATE as f32;
         config.iMultipleThreadIdc = rate.threads;
         config.iComplexityMode = LOW_COMPLEXITY;
         config.eSpsPpsIdStrategy = CONSTANT_ID;
@@ -87,6 +84,7 @@ impl Stream {
         config.iSpatialLayerNum = 1;
         config.iTemporalLayerNum = 1;
         let layer = &mut config.sSpatialLayers[0];
+        layer.iDLayerQp = self.quantizer.value.into();
         layer.uiProfileIdc = PRO_BASELINE;
         layer.iVideoWidth = width;
         layer.iVideoHeight = height;
@@ -116,12 +114,25 @@ impl Stream {
         Ok(())
     }
 
-    pub(super) fn feedback(&mut self, delivered: bool) -> Result<()> {
-        let mut feedback = SDeliveryStatus {
-            bDeliveryFlag: delivered,
-            ..Default::default()
-        };
-        self.option(ENCODER_OPTION_DELIVERY_STATUS, &mut feedback)
+    pub(super) fn adjust(
+        &mut self,
+        input: &Prepared,
+        history: &History,
+        ceiling: u8,
+    ) -> Result<()> {
+        if !self.quantizer.update(input, history, ceiling) {
+            return Ok(());
+        }
+        let raw = self.handle.as_ptr();
+        let key = ENCODER_OPTION_SVC_ENCODE_PARAM_EXT;
+        let mut config = SEncParamExt::default();
+        let out = ptr::from_mut(&mut config).cast();
+        let status = unsafe { (**raw).GetOption.unwrap()(raw, key, out) };
+        if status != 0 {
+            return Err(Error::other("OpenH264 configuration unavailable"));
+        }
+        config.sSpatialLayers[0].iDLayerQp = self.quantizer.value.into();
+        self.option(key, &mut config)
     }
 
     pub(super) fn encode(&mut self, pixels: &mut [u8]) -> Result<Encoded> {

@@ -1,9 +1,12 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::datagram::{Interruption, Stamp};
+use super::delivery::SEND_INTERVAL;
 use super::protocol::DisplayCommand;
 use crate::frame::Rect;
 
@@ -122,5 +125,65 @@ impl Audit {
 impl Drop for Audit {
     fn drop(&mut self) {
         self.close(None, "cancelled");
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Stages {
+    pub(super) queue: Duration,
+    pub(super) capture: Duration,
+    pub(super) encode: Duration,
+    pub(super) send: Duration,
+    pub(super) bytes: usize,
+    pub(super) media: Option<Stamp>,
+    pub(super) pacing: Duration,
+    pub(super) recovery: Option<(u64, Interruption)>,
+}
+
+pub(super) struct Timeline<'a> {
+    audit: &'a Audit,
+    recent: VecDeque<Stages>,
+    last: Option<Instant>,
+}
+
+impl<'a> Timeline<'a> {
+    pub(super) fn new(audit: &'a Audit) -> Self {
+        Self {
+            audit,
+            recent: VecDeque::new(),
+            last: None,
+        }
+    }
+
+    pub(super) fn observe(&mut self, sample: Stages) {
+        let incident = sample.recovery.is_some();
+        if sample.bytes == 0 && !incident {
+            return;
+        }
+        let work = sample.queue + sample.capture + sample.encode;
+        let elapsed = work + sample.send + sample.pacing;
+        if self.recent.len() == 8 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(sample);
+        let slow = elapsed >= SEND_INTERVAL * 3;
+        if !incident && !slow {
+            return;
+        }
+        if self
+            .last
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.report();
+        self.last = Some(Instant::now());
+    }
+
+    pub(super) fn report(&self) {
+        if !self.recent.is_empty() {
+            self.audit
+                .record("frame_timing", format_args!("recent={:?}", self.recent));
+        }
     }
 }

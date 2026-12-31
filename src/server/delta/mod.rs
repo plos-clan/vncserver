@@ -8,7 +8,8 @@ use map::DamageMap;
 use smallvec::SmallVec;
 use std::time::{Duration, Instant};
 
-use crate::frame::{Areas, Image, Merge, Rect, Rgba};
+use super::update::Write;
+use crate::frame::{Areas, Merge, Rect, Rgba, Snapshot};
 
 pub(super) use map::Zone;
 pub(super) use scan::Scan;
@@ -88,13 +89,63 @@ impl Delta {
         }
     }
 
-    pub(super) fn initialize(&mut self, image: Image<'_>) -> bool {
-        if self.pixels.is_some() || image.pixels.len() != self.bounds.area() {
-            return false;
+    pub(super) fn commit(
+        &mut self,
+        src: &Snapshot,
+        writes: impl Iterator<Item = Write> + Clone,
+    ) -> std::io::Result<Areas> {
+        let mut debt = Areas::new();
+        if self.pixels.is_none() && self.initialize(src, writes.clone())? {
+            return Ok(debt);
         }
+        for write in writes {
+            let (source, rect, quality) = match write {
+                Write::Copy(copy) => {
+                    self.apply_copy(&copy);
+                    continue;
+                }
+                Write::Paint(source, target, quality) => (source, target, quality),
+            };
+            let image = source.image(src)?;
+            let tile = rect.relative_to(source.rect);
+            self.remember(rect, image.rows(tile), quality);
+            if quality == Fidelity::Exact {
+                debt.subtract(rect);
+            } else {
+                debt.add(rect);
+            }
+        }
+        Ok(debt)
+    }
+
+    fn initialize(
+        &mut self,
+        src: &Snapshot,
+        mut writes: impl Iterator<Item = Write>,
+    ) -> std::io::Result<bool> {
+        let Some(Write::Paint(source, first, Fidelity::Exact)) = writes.next() else {
+            return Ok(false);
+        };
+        if source.rect != self.bounds {
+            return Ok(false);
+        }
+        let mut coverage = smallvec::smallvec![first];
+        for write in writes {
+            let Write::Paint(next, rect, Fidelity::Exact) = write else {
+                return Ok(false);
+            };
+            if next != source {
+                return Ok(false);
+            }
+            coverage.add(rect);
+        }
+        if !coverage.covers(self.bounds) {
+            return Ok(false);
+        }
+        let image = source.image(src)?;
         let exact = |&pixel| ReferencePixel::new(pixel, Fidelity::Exact);
         self.pixels = Some(image.pixels.iter().map(exact).collect());
-        true
+        Ok(true)
     }
 
     pub(super) fn forget(&mut self, region: Rect) {
@@ -110,7 +161,7 @@ impl Delta {
 
     fn rows(&mut self, rect: Rect) -> impl Iterator<Item = &mut [ReferencePixel]> {
         let stride = usize::from(self.bounds.width);
-        let start = usize::from(rect.y) * stride + usize::from(rect.x);
+        let start = rect.offset(stride);
         let pixels = self.pixels.get_or_insert_with(|| {
             vec![ReferencePixel::default(); self.bounds.area()].into_boxed_slice()
         });
@@ -120,7 +171,7 @@ impl Delta {
             .map(move |row| &mut row[..usize::from(rect.width)])
     }
 
-    pub(super) fn apply_copy(&mut self, copy: &CopyRect) {
+    fn apply_copy(&mut self, copy: &CopyRect) {
         let target = copy.target;
         self.settle(target);
         let Some(pixels) = self.pixels.as_deref_mut() else {
@@ -200,15 +251,9 @@ impl Delta {
         rows: impl Iterator<Item = &'a [Rgba]>,
         fidelity: Fidelity,
     ) {
-        let store = |pixel| ReferencePixel::new(pixel, fidelity);
         for (row, previous) in rows.zip(self.rows(region)) {
-            let (src, tail) = row.as_chunks::<16>();
-            let (dst, rest) = previous.as_chunks_mut::<16>();
-            for (block, out) in src.iter().zip(dst) {
-                *out = block.map(store);
-            }
-            for (&pixel, old) in tail.iter().zip(rest) {
-                *old = store(pixel);
+            for (&pixel, old) in row.iter().zip(previous) {
+                *old = ReferencePixel::new(pixel, fidelity);
             }
         }
         self.settle(region);

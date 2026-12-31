@@ -31,7 +31,7 @@ impl Snapshot {
             };
             let to = overlap.relative_to(area);
             let stride = usize::from(area.width);
-            let start = usize::from(to.y) * stride + usize::from(to.x);
+            let start = to.offset(stride);
             let rows = image.rows(overlap.relative_to(rect));
             for (source, row) in rows.zip(target[start..].chunks_mut(stride)) {
                 row[..source.len()].copy_from_slice(source);
@@ -40,7 +40,7 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameSource {
     pub(crate) rect: Rect,
     offset: usize,

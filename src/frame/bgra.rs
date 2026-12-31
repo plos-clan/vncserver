@@ -74,7 +74,7 @@ impl<'a> BgraImage<'a> {
         let stride = usize::from(self.bounds.width);
         let x = usize::from(rect.x);
         let width = usize::from(rect.width);
-        let offset = usize::from(rect.y) * stride + x;
+        let offset = rect.offset(stride);
         let rows = pixels[offset..].chunks_mut(stride);
         let lines = (rect.y..rect.y + rect.height).zip(rows);
         lines.map(move |(y, dst)| {

@@ -3,12 +3,14 @@ use smallvec::SmallVec;
 use std::io::{self, Result};
 use std::time::Instant;
 
-use super::{Flow, FrameUpdate, Impact, Path, Plan, Scene, Update};
+use super::{Areas, Flow, FrameUpdate, Impact, Path, Plan, Scene, Update, datagram};
 use crate::encoding::{Batch, BatchPlan, Encoder, History, JpegMode};
 use crate::encoding::{ENCODING_COPY_RECT, ENCODING_H264, PAGE};
-use crate::encoding::{Picture, VideoBudget, VideoFrame};
+use crate::encoding::{FrameKind, Picture, VideoBudget, VideoFrame};
 use crate::frame::Rect;
-use crate::server::update::{PageScope, Prediction, Publication};
+use crate::server::datagram::Channel;
+use crate::server::delivery::Permit;
+use crate::server::update::{PageScope, PageStage, Publication};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Motion {
@@ -18,18 +20,12 @@ pub(super) enum Motion {
 }
 
 impl Motion {
-    fn constrained(path: Path) -> Self {
+    fn constrained(path: &Path) -> Self {
         match path {
-            Path::Media(channel) if !channel.ordered => Self::Deferred,
+            Path::Media(channel) if channel.ordered.is_none() => Self::Deferred,
             _ => Self::Still,
         }
     }
-}
-
-enum VideoResult {
-    Ready(Prediction),
-    PreferStill,
-    Insufficient,
 }
 
 pub(super) struct Page {
@@ -45,40 +41,94 @@ impl Page {
 
 #[derive(Default)]
 pub(in crate::server) struct FrameWriter {
-    pub(super) encoder: Encoder,
+    pub(in crate::server) encoder: Encoder,
     pub(super) page: Option<Page>,
     pub(super) generation: u32,
-    pub(in crate::server) flow: Flow,
+    packetizer: datagram::Packetizer,
+    pub(in crate::server) emission: Option<Channel<datagram::Frame>>,
     pub(in crate::server) output: BytesMut,
 }
 
 impl FrameWriter {
+    pub(super) fn stream(&self) -> Flow {
+        let page = self.page.as_ref().map(|page| page.scope.kind);
+        match page {
+            Some(Update::Refresh) => Flow::Refresh(self.generation),
+            _ => Flow::Stream,
+        }
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        channel: Option<&datagram::Plan>,
+        flow: Flow,
+        impact: Impact,
+    ) -> Result<Option<Areas>> {
+        let route = match channel {
+            Some(link) => link.route(self.output.len(), &impact, flow),
+            None => Some(Channel::Ordered(flow)),
+        };
+        let Some(route) = route else {
+            self.output.clear();
+            return Ok(Some(impact.changed));
+        };
+        let emission = match route {
+            Channel::Ordered(flow) => Channel::Ordered(flow),
+            Channel::Media(shipment) => {
+                let packetizer = &mut self.packetizer;
+                let frame = packetizer.split(shipment, impact, &mut self.output)?;
+                Channel::Media(frame)
+            }
+        };
+        self.emission = Some(emission);
+        Ok(None)
+    }
+
     pub(super) fn motion(
         &mut self,
         scene: &mut Scene,
         plan: &Plan,
         impact: &mut Impact,
     ) -> Result<Motion> {
-        if scene.draft.copies.is_empty() && scene.draft.videos.is_empty() {
+        let draft = &mut scene.draft;
+        let permit = match &plan.path {
+            Path::Ordered(grant) => grant.permit,
+            _ => Permit::Ready,
+        };
+        if draft.videos.is_empty() && permit == Permit::Video {
+            draft.clear();
+            return Ok(Motion::Deferred);
+        }
+        if draft.videos.is_empty() && draft.copies.is_empty() {
             return Ok(Motion::Still);
         }
+        let patches = draft.remaining.pixels();
         let attempt = self.encode_motion(scene, plan, impact)?;
         if matches!(attempt, Motion::Written(_)) {
             return Ok(attempt);
         }
         self.output.truncate(4);
-        if impact.video.is_some() {
+        if matches!(impact.publication, Publication::Video(_)) {
             for (_, region) in &scene.draft.videos {
                 self.encoder.invalidate(region.rect);
             }
         }
         *impact = Impact::default();
-        if attempt == Motion::Deferred {
+        let wait = match permit {
+            Permit::Ready => false,
+            Permit::Video => true,
+            Permit::Shared => {
+                let copies = &scene.draft.copies;
+                let reused: usize = copies.iter().map(|copy| copy.target.area()).sum();
+                reused > patches
+            }
+        };
+        if wait || attempt == Motion::Deferred {
             scene.draft.clear();
-        } else {
-            scene.draft.flatten();
+            return Ok(Motion::Deferred);
         }
-        Ok(attempt)
+        scene.draft.repaint();
+        Ok(Motion::Still)
     }
 
     fn encode_motion(
@@ -92,61 +142,60 @@ impl FrameWriter {
             return Ok(Motion::Still);
         };
         let demand = scene.draft.video_cost();
-        let refresh = self.encoder.tile_limit();
         let limit = match demand {
-            Some(cost) => plan.video_limit(cost, refresh),
-            None => scene.draft.copy_limit(plan, &scene.delta, refresh),
+            Some(cost) => Some(plan.video_limit(cost)),
+            None => scene.draft.copy_limit(plan, &scene.delta),
         };
-        let header = FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
-        if 4 + scene.draft.copies.len() * header > limit {
+        let Some(limit) = limit else {
             return Ok(Motion::Still);
-        }
-        for (_, copy) in &scene.draft.copies {
+        };
+        for copy in &scene.draft.copies {
             FrameUpdate::rectangle(&mut self.output, copy.target, ENCODING_COPY_RECT);
             self.output.put_u16(copy.source.x);
             self.output.put_u16(copy.source.y);
         }
         if let Some(cost) = demand {
-            let header = FrameUpdate::RECTANGLE_HEADER_BYTES + 8;
+            let header = FrameUpdate::VIDEO_HEADER;
             let reserved = self.output.len() + scene.draft.videos.len() * header;
-            if let Path::Media(channel) = plan.path
+            if let Path::Media(channel) = &plan.path
                 && !channel.admits(cost, reserved)
             {
-                return Ok(Motion::Deferred);
+                return Ok(Motion::constrained(&plan.path));
             }
             let available = limit.saturating_sub(reserved);
-            match self.video(scene, plan, available)? {
-                VideoResult::Ready(prediction) => impact.video = Some(prediction),
-                VideoResult::PreferStill => return Ok(Motion::Still),
-                VideoResult::Insufficient => return Ok(Motion::constrained(plan.path)),
-            }
+            let kind = match self.video(scene, plan, available)? {
+                Picture::Ready(_) if cost.kind == FrameKind::Recovery => cost.kind,
+                Picture::Ready(kind) => kind,
+                Picture::Still => return Ok(Motion::Still),
+                Picture::Oversize => return Ok(Motion::constrained(&plan.path)),
+            };
+            impact.publication = Publication::Video(kind);
         }
         if scene.draft.parts.is_empty() {
             return Ok(Motion::Written(count));
         }
-        scene.draft.parts.reverse();
         let batch = scene.draft.batch(plan, &mut scene.delta, limit, None);
         impact.linked = true;
-        let total = self.write_parts(scene, batch, count)?;
+        let total = self.write_parts(scene, batch, count, false)?;
         if scene.draft.parts.is_empty() {
             return Ok(Motion::Written(total));
         }
         Ok(Motion::Still)
     }
 
-    fn video(&mut self, scene: &Scene, plan: &Plan, room: usize) -> Result<VideoResult> {
-        let target = plan.budget.map_or(room, |link| link.bytes.min(room));
+    fn video(&mut self, scene: &Scene, plan: &Plan, room: usize) -> Result<Picture> {
+        let target = plan.path.budget().map_or(room, |link| link.bytes.min(room));
         let page = plan.desktop_limit(scene, self);
         let Some(video) = &mut self.encoder.video else {
-            return Ok(VideoResult::PreferStill);
+            return Ok(Picture::Still);
         };
         let videos = &scene.draft.videos;
         let total: usize = videos.iter().map(|(_, r)| r.rect.area()).sum();
         if room == 0 {
-            return Ok(VideoResult::Insufficient);
+            return Ok(Picture::Oversize);
         }
         if scene.delta.cost.fits(total, total / 8, target) {
-            return Ok(VideoResult::PreferStill);
+            return Ok(Picture::Still);
         }
         let mut frames = SmallVec::<[_; 2]>::new();
         let permits = VideoBudget::parallelism(total, *super::WORKERS);
@@ -159,6 +208,7 @@ impl FrameWriter {
             let area = region.rect.area();
             let share = room.saturating_mul(area) / total;
             let budget = VideoBudget {
+                progress: plan.progress,
                 target: (target.saturating_mul(area) / total).max(1),
                 intra: page.min(share).saturating_mul(share).isqrt(),
                 threads: VideoBudget::parallelism(area, workers.into()),
@@ -175,15 +225,10 @@ impl FrameWriter {
             FrameUpdate::rectangle(output, rect, ENCODING_H264);
             stream.write(output)
         });
-        Ok(match result {
-            Ok(Picture::Keyframe) => VideoResult::Ready(Prediction::Intra),
-            Ok(Picture::Predicted) => VideoResult::Ready(Prediction::Inter),
-            Ok(Picture::Oversize) => VideoResult::Insufficient,
-            Err(error) => {
-                eprintln!("OpenH264 region failed: {error}");
-                VideoResult::PreferStill
-            }
-        })
+        Ok(result.unwrap_or_else(|error| {
+            eprintln!("OpenH264 region failed: {error}");
+            Picture::Still
+        }))
     }
 
     pub(super) fn desktop(
@@ -203,7 +248,8 @@ impl FrameWriter {
         } else {
             batch.limit = usize::MAX;
         }
-        let count = self.write_parts(scene, batch, 0)?;
+        let fill = !matches!(plan.path, Path::Direct(_)) && self.page.is_some();
+        let count = self.write_parts(scene, batch, 0, fill)?;
         if let Some(page) = self.page.take() {
             return self.stage(page, count, scene.draft.parts.is_empty(), impact);
         }
@@ -218,15 +264,11 @@ impl FrameWriter {
             Some(page) => page.jpeg,
             None if kind == Update::Repair => None,
             None => {
-                let limit = self.encoder.tile_limit();
-                let cap = plan.desktop_limit(scene, self).min(limit);
+                let cap = plan.desktop_limit(scene, self);
                 scene.draft.remaining.jpeg(plan, &scene.delta, cap)
             }
         };
-        let parts = &mut scene.draft.parts;
-        if self.page.is_none() {
-            parts.reverse();
-        }
+        let parts = &scene.draft.parts;
         if self.page.is_none() && self.encoder.pages {
             let targets = parts.iter().map(|p| p.tile.translated(p.source.rect));
             let region = targets.reduce(Rect::union).unwrap();
@@ -266,11 +308,17 @@ impl FrameWriter {
         header.put_u32(page.part);
         let revisable = page.scope.kind != Update::Refresh;
         header.put_u8(u8::from(done) | (u8::from(revisable) << 1));
+        let stage = if done {
+            PageStage::Final
+        } else if revisable && page.part != 0 {
+            PageStage::Open(page.scope.region)
+        } else {
+            PageStage::Exclusive
+        };
         impact.publication = Publication::Page {
             generation: self.generation,
-            part: page.part,
-            last: done,
-            scope: page.scope,
+            stage,
+            repair: page.scope.kind == Update::Repair,
         };
         if !done {
             page.part += 1;
@@ -284,6 +332,7 @@ impl FrameWriter {
         scene: &mut Scene,
         batch_plan: BatchPlan,
         mut sent: u16,
+        filling: bool,
     ) -> Result<u16> {
         let draft = &mut scene.draft;
         let output = &mut self.output;
@@ -293,7 +342,6 @@ impl FrameWriter {
         let limit = batch_plan.limit;
         let paged = self.page.is_some();
         let available = u16::MAX - u16::from(paged);
-        let filling = self.flow == Flow::Stream && paged;
         let mut batch = Batch::new(&mut self.encoder, batch_plan);
         while sent < available {
             let room = limit.saturating_sub(output.len());
@@ -301,7 +349,7 @@ impl FrameWriter {
                 break;
             }
             let fill = filling && room > limit / 2;
-            let split = (sent == 0 || fill).then_some(room);
+            let split = (!paged || sent == 0 || fill).then_some(room);
             if !draft.write_next(&scene.pixels, &mut batch, output, split)? {
                 break;
             }
@@ -311,7 +359,8 @@ impl FrameWriter {
         let photos = initial.photo - draft.remaining.photo;
         let publish = paged || draft.parts.is_empty();
         batch.finish(publish);
-        let bytes = publish.then_some(output.len() - start);
+        let observed = publish || !draft.copies.is_empty();
+        let bytes = observed.then_some(output.len() - start);
         let repair = self
             .page
             .as_ref()

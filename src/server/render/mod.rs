@@ -5,23 +5,24 @@ mod schedule;
 mod writer;
 
 use compose::Scene;
-use plan::Plan;
+use plan::{Feedback, Path, Plan};
 use std::io::Result;
 use std::sync::LazyLock;
 use std::time::Instant;
 
+use super::audit::Stages;
 use super::damage::DamageQueue;
-use super::datagram::{self, Packetizer, Path};
+use super::datagram::{self, Channel, Traffic};
 use super::delivery::{Flow, SEND_INTERVAL};
 use super::delta::Delta;
 use super::protocol::{ENCODING_DESKTOP_SIZE, FrameUpdate};
-use crate::encoding::{Fidelity, FrameKind};
+use crate::encoding::Fidelity;
 use crate::frame::{Areas, Image, Rect, Rgba};
 use crate::server::update::{Impact, Publication, Update};
 
 pub(super) use schedule::Scheduler;
 use schedule::Wait;
-pub(super) use writer::FrameWriter;
+use writer::FrameWriter;
 use writer::Motion;
 
 pub(super) static WORKERS: LazyLock<usize> = LazyLock::new(|| {
@@ -33,9 +34,8 @@ pub(super) struct Renderer {
     scene: Scene,
     wait: Wait,
     feedback: Vec<Rgba>,
-    packetizer: Packetizer,
     pub(super) writer: FrameWriter,
-    pub(super) transmission: Option<datagram::Frame>,
+    pub(super) stages: Stages,
 }
 
 impl Renderer {
@@ -45,9 +45,8 @@ impl Renderer {
             scene,
             wait: Wait::default(),
             feedback: Vec::new(),
-            packetizer: Packetizer::default(),
             writer: FrameWriter::default(),
-            transmission: None,
+            stages: Stages::default(),
         };
         Box::new(renderer)
     }
@@ -78,6 +77,7 @@ impl Renderer {
 
     fn resize(&mut self, bounds: Rect) {
         self.reset(bounds);
+        self.writer.emission = Some(Channel::Ordered(Flow::Direct));
         FrameUpdate::header(&mut self.writer.output, 1);
         FrameUpdate::rectangle(&mut self.writer.output, bounds, ENCODING_DESKTOP_SIZE);
     }
@@ -96,6 +96,23 @@ impl Renderer {
         }
     }
 
+    fn traffic(&self, view: Rect, changes: Option<Rect>) -> Traffic {
+        if self.writer.page.is_none()
+            && let Some(region) = changes
+            && let Some(video) = &self.writer.encoder.video
+            && let Some(cost) = video.demand(region)
+        {
+            return Traffic::Video(cost);
+        }
+        if changes.is_none() && self.scene.delta.deadline(view).is_some() {
+            return Traffic::Repair;
+        }
+        if self.writer.page.is_some() {
+            return Traffic::Bulk;
+        }
+        Traffic::Interactive
+    }
+
     fn capture(&mut self, damage: &DamageQueue, plan: &Plan) -> Update {
         let since = self.cancel_page(damage);
         if let Some(refresh) = plan.refresh {
@@ -109,7 +126,7 @@ impl Renderer {
         }
         if self.scene.regions.is_empty() {
             let page = plan.desktop_limit(&self.scene, &self.writer);
-            let room = plan.budget.map_or(page, |b| page.max(b.capacity));
+            let room = plan.path.budget().map_or(page, |b| page.max(b.capacity));
             self.scene
                 .delta
                 .collect_due(plan.viewport, room, &mut self.scene.regions);
@@ -128,6 +145,10 @@ impl Renderer {
 
     fn render(&mut self, plan: &Plan, job: Update, damage: &DamageQueue) -> Result<()> {
         FrameUpdate::header(&mut self.writer.output, 0);
+        let flow = match plan.path {
+            Path::Direct(_) => Flow::Direct,
+            _ => self.writer.stream(),
+        };
         let mut impact = Impact::default();
         let count = self.encode(plan, job, damage, &mut impact)?;
         if count == 0 {
@@ -136,13 +157,20 @@ impl Renderer {
         }
         self.writer.output[2..4].copy_from_slice(&count.to_be_bytes());
         let complete = self.writer.page.is_none();
-        if complete {
-            self.scene.draft.describe(&mut impact);
+        if complete && matches!(plan.path, Path::Media(_)) {
+            impact.extend(self.scene.draft.writes());
         }
-        if !self.send(plan.path, impact, damage)? || !complete {
-            return Ok(());
+        let channel = match &plan.path {
+            Path::Media(link) => Some(link),
+            _ => None,
+        };
+        if let Some(lost) = self.writer.finish(channel, flow, impact)? {
+            self.scene.draft.clear();
+            self.recover(lost, damage);
+        } else if complete {
+            self.scene.commit(plan, &self.writer.encoder)?;
         }
-        self.scene.commit(plan, &self.writer.encoder)
+        Ok(())
     }
 
     fn encode(
@@ -156,13 +184,14 @@ impl Renderer {
             return self.writer.desktop(&mut self.scene, plan, job, impact);
         }
         self.scene.compose(&mut self.writer.encoder, plan, job)?;
-        let stream = self.writer.flow == Flow::Stream;
+        let stream = !matches!(plan.path, Path::Direct(_));
         let revisable = stream && matches!(job, Update::Incremental { .. });
         if revisable && damage.preempt(&self.scene.regions) {
             self.scene.draft.clear();
             damage.restore(&self.scene.regions);
             return Ok(0);
         }
+        self.scene.draft.prepare();
         match self.writer.motion(&mut self.scene, plan, impact)? {
             Motion::Written(count) => Ok(count),
             Motion::Still => self.writer.desktop(&mut self.scene, plan, job, impact),
@@ -174,28 +203,30 @@ impl Renderer {
         }
     }
 
-    fn respond(&mut self, rect: Rect, plan: &Plan, damage: &DamageQueue) -> Result<()> {
-        let mut impact = Impact::default();
+    fn respond(&mut self, feedback: Feedback, damage: &DamageQueue) -> Result<()> {
+        let Feedback { rect, limit, media } = feedback;
         let generation = self.writer.page.as_ref().map(|_| self.writer.generation);
-        if let Some(id) = generation {
-            impact.publication = Publication::Overlay(id);
-        }
+        let mut impact = Impact {
+            publication: Publication::Feedback(generation),
+            ..Impact::default()
+        };
         FrameUpdate::header(&mut self.writer.output, 1);
         FrameUpdate::coordinates(&mut self.writer.output, rect);
         let image = Image::new(&self.feedback, rect.width, rect.height)?;
         self.writer
             .encoder
             .feedback(image, &mut self.writer.output, generation)?;
-        if self.writer.output.len() > plan.desktop_limit(&self.scene, &self.writer) {
+        if self.writer.output.len() > limit {
             self.writer.output.clear();
             damage.restore(&[rect]);
             return Ok(());
         }
         impact.changed.push(rect);
-        if !self.send(plan.path, impact, damage)? {
+        let lost = self.writer.finish(media.as_ref(), Flow::Feedback, impact)?;
+        if let Some(lost) = lost {
+            self.recover(lost, damage);
             return Ok(());
         }
-        let image = Image::new(&self.feedback, rect.width, rect.height)?;
         let tile = Rect::new(0, 0, rect.width, rect.height);
         self.scene
             .delta
@@ -205,32 +236,5 @@ impl Renderer {
             self.scene.pixels.revise(rect, image, &self.scene.regions);
         }
         Ok(())
-    }
-
-    fn send(&mut self, path: Path, impact: Impact, queue: &DamageQueue) -> Result<bool> {
-        let Path::Media(channel) = path else {
-            return Ok(true);
-        };
-        if channel.ordered
-            && let Some(cost) = self.scene.draft.video_cost()
-            && cost.kind == FrameKind::Recovery
-        {
-            return Ok(true);
-        }
-        let Some(path) = channel.route(self.writer.output.len(), &impact) else {
-            self.writer.output.clear();
-            self.scene.draft.clear();
-            self.recover(impact.changed, queue);
-            return Ok(false);
-        };
-        if matches!(path, Path::Ordered) {
-            return Ok(true);
-        }
-        let writer = &mut self.writer;
-        let frame = self
-            .packetizer
-            .split(channel, impact, &mut writer.output, writer.flow)?;
-        self.transmission = Some(frame);
-        Ok(true)
     }
 }

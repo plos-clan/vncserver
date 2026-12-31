@@ -1,12 +1,8 @@
 use std::time::Instant;
 
-use crate::frame::{Areas, Merge, Rect};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Prediction {
-    Intra,
-    Inter,
-}
+use super::delta::CopyRect;
+use crate::encoding::{Fidelity, FrameKind};
+use crate::frame::{Areas, FrameSource, Merge, Rect};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Update {
@@ -24,44 +20,71 @@ pub(super) struct PageScope {
     pub(super) kind: Update,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PageStage {
+    Exclusive,
+    Open(Rect),
+    Final,
+}
+
 #[derive(Default, Clone, Copy)]
 pub(super) enum Publication {
     #[default]
     Direct,
+    Video(FrameKind),
     Page {
         generation: u32,
-        part: u32,
-        last: bool,
-        scope: PageScope,
+        stage: PageStage,
+        repair: bool,
     },
-    Overlay(u32),
+    Feedback(Option<u32>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Write {
+    Copy(CopyRect),
+    Paint(FrameSource, Rect, Fidelity),
 }
 
 #[derive(Default)]
 pub(super) struct Impact {
     pub(super) changed: Areas,
     pub(super) reads: Areas,
-    pub(super) video: Option<Prediction>,
     pub(super) linked: bool,
     pub(super) publication: Publication,
 }
 
+impl Extend<Write> for Impact {
+    fn extend<I: IntoIterator<Item = Write>>(&mut self, writes: I) {
+        for write in writes {
+            let target = match write {
+                Write::Copy(copy) => {
+                    self.reads.push(copy.source);
+                    copy.target
+                }
+                Write::Paint(_, target, _) => target,
+            };
+            self.changed.add(target);
+        }
+    }
+}
+
 impl Impact {
     pub(super) fn protected(&self) -> bool {
-        matches!(self.publication, Publication::Page { .. })
-            || !self.reads.is_empty()
-            || self.video == Some(Prediction::Intra)
+        use Publication::*;
+        let key = matches!(self.publication, Page { .. } | Video(FrameKind::Intra));
+        key || !self.reads.is_empty()
     }
 
     pub(super) fn dependent(&self) -> bool {
-        let predictive = self.video == Some(Prediction::Inter);
-        let ordered = matches!(self.publication, Publication::Page { .. });
-        predictive || self.linked || !self.reads.is_empty() || ordered
+        use FrameKind::Predicted;
+        use Publication::*;
+        let ordered = matches!(self.publication, Page { .. } | Video(Predicted));
+        ordered || self.linked || !self.reads.is_empty()
     }
 
     pub(super) fn replayable(&self) -> bool {
-        let direct = matches!(self.publication, Publication::Direct);
-        direct && !self.reads.is_empty() && self.video.is_none()
+        matches!(self.publication, Publication::Direct) && !self.reads.is_empty()
     }
 
     pub(super) fn allows_preview(&self, feedback: &Self) -> bool {
@@ -69,54 +92,31 @@ impl Impact {
         if self.changed.overlaps(writes) || self.reads.overlaps(writes) {
             return false;
         }
-        let Publication::Overlay(id) = feedback.publication else {
-            return self.video.is_some() || self.replayable();
+        let Publication::Feedback(Some(id)) = feedback.publication else {
+            return matches!(self.publication, Publication::Video(_)) || self.replayable();
         };
-        let Publication::Page {
-            generation,
-            part,
-            last,
-            scope,
-        } = self.publication
-        else {
-            return false;
-        };
-        if generation != id || last || part == 0 {
-            return false;
+        match self.publication {
+            Publication::Page {
+                generation,
+                stage: PageStage::Open(region),
+                ..
+            } if generation == id => writes.iter().all(|r| r.intersect(region).is_none()),
+            _ => false,
         }
-        if scope.kind == Update::Refresh {
-            return false;
-        }
-        writes.iter().all(|r| r.intersect(scope.region).is_none())
     }
 
     pub(super) fn replaces(&self, earlier: &Self) -> bool {
         use Publication::*;
-        if let Page {
-            generation, last, ..
-        } = earlier.publication
-        {
-            let Page {
-                generation: new,
-                part,
-                ..
-            } = self.publication
-            else {
-                return false;
-            };
-            return !last && part == 0 && generation != new;
-        }
-        if !matches!((self.publication, earlier.publication), (Direct, Direct)) {
-            return false;
-        }
         if self.dependent() || self.changed.is_empty() {
             return false;
         }
         if earlier.linked || !earlier.reads.is_empty() {
             return false;
         }
-        if earlier.video.is_some() && self.video != Some(Prediction::Intra) {
-            return false;
+        match (self.publication, earlier.publication) {
+            (Direct | Video(_), Direct | Feedback(None)) => {}
+            (Video(FrameKind::Intra), Video(_)) => {}
+            _ => return false,
         }
         earlier
             .changed

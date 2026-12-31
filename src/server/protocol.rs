@@ -222,6 +222,7 @@ pub(super) struct FrameUpdate;
 impl FrameUpdate {
     pub(super) const RECTANGLE_HEADER_BYTES: usize = 12;
     pub(super) const MIN_BYTES: usize = 4 + Self::RECTANGLE_HEADER_BYTES + 4;
+    pub(super) const VIDEO_HEADER: usize = Self::RECTANGLE_HEADER_BYTES + 8;
 
     pub(super) fn header(output: &mut BytesMut, count: u16) {
         output.put_u16(0);

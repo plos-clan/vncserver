@@ -3,6 +3,7 @@ use crate::frame::{Columns, Rect};
 
 pub(super) const ANCHOR: usize = 8;
 const GRID: usize = 16;
+const MIN_OVERLAP_DIVISOR: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::server) struct CopyRect {
@@ -60,7 +61,8 @@ impl Anchor {
     }
 
     fn positions(center: usize, extent: usize) -> impl Iterator<Item = usize> {
-        (1..=extent / 2).flat_map(move |distance| {
+        let limit = extent - extent.div_ceil(MIN_OVERLAP_DIVISOR);
+        (1..=limit).flat_map(move |distance| {
             let left = center.checked_sub(distance);
             let right = center + distance;
             [left, (right < extent).then_some(right)]
@@ -68,6 +70,11 @@ impl Anchor {
                 .flatten()
         })
     }
+}
+
+pub(super) struct Shift {
+    pub(super) copy: CopyRect,
+    pub(super) columns: Option<Columns>,
 }
 
 pub(super) struct ScrollSearch<'a> {
@@ -79,7 +86,7 @@ pub(super) struct ScrollSearch<'a> {
 }
 
 impl ScrollSearch<'_> {
-    pub(super) fn candidate(&self) -> Option<CopyRect> {
+    fn candidate(&self) -> Option<CopyRect> {
         let width = usize::from(self.region.width);
         let height = usize::from(self.region.height);
         let span = width.checked_sub(ANCHOR)?;
@@ -121,8 +128,9 @@ impl ScrollSearch<'_> {
     }
 
     fn sample(span: usize, band: usize, within: usize) -> usize {
-        let middle = span - 2 * (span / 4);
-        span / 4 + (band * GRID + within) * middle / (GRID * GRID)
+        let margin = span / (2 * MIN_OVERLAP_DIVISOR);
+        let inner = span - 2 * margin;
+        margin + (band * GRID + within) * inner / (GRID * GRID)
     }
 
     fn best_copy(&self, anchors: &mut [Option<Anchor>]) -> Option<CopyRect> {
@@ -190,7 +198,7 @@ impl ScrollSearch<'_> {
         let width = self.region.width - dx;
         let height = self.region.height - dy;
         let overlap = usize::from(width) * usize::from(height);
-        if overlap <= self.region.area() / 2 {
+        if overlap < self.region.area().div_ceil(MIN_OVERLAP_DIVISOR) {
             return None;
         }
         let sx = x.saturating_sub(anchor.x);
@@ -211,41 +219,34 @@ impl ScrollSearch<'_> {
         })
     }
 
-    pub(super) fn exact(&self, copy: CopyRect) -> Option<CopyRect> {
+    pub(super) fn find(&self) -> Option<Shift> {
+        let copy = self.candidate()?;
         let source = copy.source.relative_to(self.region);
         let target = copy.target.relative_to(self.region);
-        let from = usize::from(source.y) * self.stride + usize::from(source.x);
-        let to = usize::from(target.y) * self.pitch + usize::from(target.x);
-        let width = usize::from(target.width);
-        let current = self.current[to..].chunks(self.pitch);
-        let reference = self.reference[from..].chunks(self.stride);
-        let lines = reference.zip(current).take(usize::from(target.height));
-        for (old, row) in lines {
-            if !ReferencePixel::identical(&old[..width], &row[..width]) {
-                return None;
-            }
-        }
-        Some(copy)
-    }
-
-    pub(super) fn find(&self, copy: CopyRect) -> Option<(CopyRect, Columns)> {
-        let source = copy.source.relative_to(self.region);
-        let target = copy.target.relative_to(self.region);
-        let sx = usize::from(source.x);
-        let sy = usize::from(source.y);
-        let tx = usize::from(target.x);
-        let ty = usize::from(target.y);
         let width = usize::from(target.width);
         let overlap = target.area();
+        let from = source.offset(self.stride);
+        let to = target.offset(self.stride);
+        let start = target.offset(self.pitch);
+        let current = self.current[start..].chunks(self.pitch);
+        let reference = self.reference[from..].chunks(self.stride);
+        let rows = reference.zip(current).take(usize::from(target.height));
+        let exact = rows
+            .clone()
+            .all(|(old, row)| ReferencePixel::identical(&old[..width], &row[..width]));
+        if exact {
+            return Some(Shift {
+                copy,
+                columns: None,
+            });
+        }
+        let previous = self.reference[to..].chunks(self.stride);
         let mut columns = Columns::new(width);
         let mut errors = Errors::default();
-        for row in 0..usize::from(target.height) {
-            let from = (sy + row) * self.stride + sx;
-            let to = (ty + row) * self.stride + tx;
-            let start = (ty + row) * self.pitch + tx;
-            let pixels = self.current[start..start + width].chunks(Columns::LANES);
-            let source = self.reference[from..from + width].chunks(Columns::LANES);
-            let old = self.reference[to..to + width].chunks(Columns::LANES);
+        for ((original, row), prior) in rows.zip(previous) {
+            let pixels = row[..width].chunks(Columns::LANES);
+            let source = original[..width].chunks(Columns::LANES);
+            let old = prior[..width].chunks(Columns::LANES);
             let blocks = pixels.zip(source).zip(old);
             for (mark, ((current, src), dst)) in columns.occupied.iter_mut().zip(blocks) {
                 *mark |= errors.compare(current, src, dst);
@@ -257,6 +258,9 @@ impl ScrollSearch<'_> {
         if errors.changed <= errors.residual * 2 {
             return None;
         }
-        Some((copy, columns))
+        Some(Shift {
+            copy,
+            columns: Some(columns),
+        })
     }
 }

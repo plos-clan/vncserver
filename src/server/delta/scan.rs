@@ -1,7 +1,7 @@
 use std::cell::OnceCell;
 use std::time::Instant;
 
-use super::scroll::{ANCHOR, Anchor, ScrollSearch};
+use super::scroll::{ANCHOR, Anchor, ScrollSearch, Shift};
 use super::{Changes, CopyRect, Delta, ReferencePixel};
 use crate::frame::{Image, Rect};
 use crate::server::protocol::FrameUpdate;
@@ -9,7 +9,7 @@ use crate::server::protocol::FrameUpdate;
 pub(in crate::server) struct Scan<'a> {
     pub(in crate::server) delta: &'a Delta,
     pub(super) previous: &'a [ReferencePixel],
-    candidate: OnceCell<Option<CopyRect>>,
+    full_shift: OnceCell<Option<Shift>>,
     pub(in crate::server) image: Image<'a>,
     pub(in crate::server) region: Rect,
 }
@@ -23,22 +23,34 @@ impl<'a> Scan<'a> {
             previous: delta.pixels.as_deref()?,
             region: rect,
             image,
-            candidate: OnceCell::new(),
+            full_shift: OnceCell::new(),
         })
     }
 
     pub(in crate::server) fn shift(&self, changes: &mut Changes) -> Option<CopyRect> {
-        let search = self.search(self.region);
-        let candidate = *self.candidate.get_or_init(|| search.candidate());
-        let copy = search.exact(candidate?)?;
-        let bounds = Rect::new(0, 0, self.region.width, self.region.height);
-        let target = copy.target.relative_to(self.region);
+        let full = self
+            .full_shift
+            .get_or_init(|| self.search(self.region).find());
+        let shift = full.as_ref()?;
         changes.patches.clear();
-        for band in bounds.without(target) {
-            self.changed(band.translated(self.region), band, &mut changes.patches);
-        }
+        self.patches(self.region, shift, &mut changes.patches);
         self.merge(&mut changes.patches);
-        Some(copy)
+        Some(shift.copy)
+    }
+
+    fn patches(&self, bounds: Rect, shift: &Shift, patches: &mut Vec<Rect>) {
+        let copy = shift.copy;
+        let crop = bounds.relative_to(self.region);
+        let target = copy.target.relative_to(self.region);
+        if let Some(columns) = &shift.columns {
+            for source in columns.bands(copy.source) {
+                let dest = source.relative_to(copy.source).translated(target);
+                self.changed(source, dest, patches);
+            }
+        }
+        for band in crop.without(target) {
+            self.changed(band.translated(self.region), band, patches);
+        }
     }
 
     pub(in crate::server) fn locate(&self, out: &mut Changes, crop: Rect, solid: bool) {
@@ -62,36 +74,26 @@ impl<'a> Scan<'a> {
     ) -> bool {
         let bytes = FrameUpdate::RECTANGLE_HEADER_BYTES + 4;
         let cost = &self.delta.cost;
-        if cost.merge(bounds.area(), bytes) || Instant::now() >= deadline {
+        if cost.merge(bounds.area(), bytes) {
             return false;
         }
-        let search = self.search(bounds);
-        let candidate = if bounds == self.region {
-            *self.candidate.get_or_init(|| search.candidate())
-        } else {
-            search.candidate()
+        let shift = match self.full_shift.get() {
+            Some(found) if bounds == self.region => found,
+            _ if Instant::now() >= deadline => return false,
+            _ => &self.search(bounds).find(),
         };
-        let scroll = candidate.and_then(|copy| search.find(copy));
-        let vertical = scroll
+        let vertical = shift
             .as_ref()
-            .is_some_and(|(c, _)| c.source.y != c.target.y);
+            .is_some_and(|s| s.copy.source.y != s.copy.target.y);
         if !vertical && changes.original.len() > 1 && Instant::now() < deadline {
             self.bands(changes, bounds, deadline);
         }
         if changes.copies.is_empty() {
-            let Some((copy, columns)) = scroll else {
+            let Some(shift) = shift else {
                 return false;
             };
-            let crop = bounds.relative_to(self.region);
-            let target = copy.target.relative_to(self.region);
-            for source in columns.bands(copy.source) {
-                let dest = source.relative_to(copy.source).translated(target);
-                self.changed(source, dest, &mut changes.patches);
-            }
-            for band in crop.without(target) {
-                self.changed(band.translated(self.region), band, &mut changes.patches);
-            }
-            changes.copies.push(copy);
+            self.patches(bounds, shift, &mut changes.patches);
+            changes.copies.push(shift.copy);
         }
         self.merge(&mut changes.patches);
         let area = |items: &[Rect]| items.iter().map(|r| r.area()).sum::<usize>();
@@ -104,8 +106,8 @@ impl<'a> Scan<'a> {
         let stride = usize::from(self.delta.bounds.width);
         let pitch = self.image.pitch;
         let crop = bounds.relative_to(self.region);
-        let offset = usize::from(bounds.y) * stride + usize::from(bounds.x);
-        let start = usize::from(crop.y) * pitch + usize::from(crop.x);
+        let offset = bounds.offset(stride);
+        let start = crop.offset(pitch);
         ScrollSearch {
             region: bounds,
             current: &self.image.pixels[start..],
@@ -174,8 +176,8 @@ impl<'a> Scan<'a> {
         let crop = target.relative_to(self.region);
         let pitch = self.image.pitch;
         let stride = usize::from(self.delta.bounds.width);
-        let start = usize::from(crop.y) * pitch + usize::from(crop.x);
-        let offset = usize::from(source.y) * stride + usize::from(source.x);
+        let start = crop.offset(pitch);
+        let offset = source.offset(stride);
         let strip = Strip {
             pixels: &self.image.pixels[start..],
             reference: &self.previous[offset..],

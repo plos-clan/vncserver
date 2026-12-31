@@ -6,7 +6,7 @@ use std::io::{self, Result};
 
 use super::compression::{Compression, Stream, Window};
 use super::palette::IndexedPalette;
-use super::{Encoded, Fidelity, PixelFormat};
+use super::{Encoded, Fidelity, Level, PixelFormat, Surface};
 use crate::frame::Image;
 use gradient::Gradient;
 use jpeg::Entropy;
@@ -84,7 +84,7 @@ impl TightEncoder {
         let control = output.len();
         let mut quality = Fidelity::Exact;
         if indexed {
-            self.indexed(usize::from(image.width), &format, output)?;
+            self.indexed(image, format, output)?;
         } else if let Filter::Jpeg(settings) = &format.filter {
             quality = Fidelity::Approximate;
             output.put_u8(0x90);
@@ -117,7 +117,7 @@ impl TightEncoder {
         self.write_block(Block::Stream(channel, format.compression), output)
     }
 
-    fn indexed(&mut self, width: usize, fmt: &Format, dst: &mut BytesMut) -> Result<()> {
+    fn indexed(&mut self, src: Image<'_>, fmt: Format, dst: &mut BytesMut) -> Result<()> {
         let colors = &self.palette.colors;
         if colors.len() == 1 {
             fmt.pixels.fill(colors[0], dst);
@@ -128,9 +128,16 @@ impl TightEncoder {
         dst.extend_from_slice(&[control, 1, (colors.len() - 1) as u8]);
         fmt.pixels.write_tight(colors, dst);
         if !bitmap {
-            let block = Block::Stream(Channel::Palette, fmt.compression);
+            let mut compression = fmt.compression;
+            if let Compression::Zstd(_, window) = compression
+                && Surface::classify(src.into()) == Surface::Photo
+            {
+                compression = Compression::Zstd(Level::Fastest, window);
+            }
+            let block = Block::Stream(Channel::Palette, compression);
             return self.write_block(block, dst);
         }
+        let width = usize::from(src.width);
         let pack = |bits: &[u8]| bits.iter().fold(0, |value, &bit| value << 1 | bit);
         let mut written = 0;
         let tail = width % 8;

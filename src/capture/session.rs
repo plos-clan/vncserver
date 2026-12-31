@@ -151,6 +151,7 @@ pub struct Capture {
     pub(super) active: Option<ActiveOutput>,
     keyboard: Option<Keyboard>,
     pointers: Option<PointerManager>,
+    clients: usize,
     pub(super) clipboard: Option<Clipboard>,
     desktop: Desktop,
 }
@@ -168,6 +169,7 @@ impl Capture {
             outputs: Vec::new(),
             active: None,
             pointers: globals.bind(&qh, 2..=2, ()).ok(),
+            clients: 0,
             clipboard: Clipboard::bind(&globals, &qh, desktop.clipboard.clone()),
             keyboard,
             desktop,
@@ -233,7 +235,7 @@ impl Capture {
         self.outputs.push(output);
     }
 
-    fn select_output(&mut self) -> Option<Instant> {
+    fn select_output(&mut self, queue: &Queue) -> Option<Instant> {
         let deadlines = self
             .outputs
             .iter()
@@ -252,13 +254,16 @@ impl Capture {
             pointer: None,
         };
         self.active = Some(active);
+        if self.clients != 0 {
+            self.attach_pointer(queue);
+        }
         None
     }
 
     fn advance(&mut self, queue: &Queue) -> Option<Instant> {
         loop {
             if self.active.is_none()
-                && let Some(at) = self.select_output()
+                && let Some(at) = self.select_output(queue)
             {
                 return Some(at);
             }
@@ -278,7 +283,12 @@ impl Capture {
     fn input(&mut self, event: ServerEvent, queue: &Queue) {
         use ServerEvent::*;
         let result = match event {
-            PointerMove(event) => return self.pointer(event, queue),
+            ClientConnected { .. } => {
+                self.clients += 1;
+                return self.attach_pointer(queue);
+            }
+            ClientDisconnected { client_id } => self.disconnect(client_id),
+            PointerMove(event) => return self.pointer(event),
             CutText { text, .. } if let Some(clipboard) = &mut self.clipboard => {
                 return clipboard.set_selection(text, queue);
             }
@@ -289,8 +299,7 @@ impl Capture {
             } if let Some(input) = &mut self.keyboard => {
                 input.transition(client_id, Keysym::new(key), down)
             }
-            ClientDisconnected { client_id } => self.disconnect(client_id),
-            ClientConnected { .. } | CutText { .. } | KeyPress { .. } => return,
+            CutText { .. } | KeyPress { .. } => return,
         };
         if let Err(error) = result {
             self.keyboard = None;
@@ -298,11 +307,24 @@ impl Capture {
         }
     }
 
+    fn attach_pointer(&mut self, queue: &Queue) {
+        let (Some(active), Some(manager)) = (&mut self.active, &self.pointers) else {
+            return;
+        };
+        let output = &active.output.proxy;
+        active
+            .pointer
+            .get_or_insert_with(|| Pointer::new(manager, output, queue));
+    }
+
     fn disconnect(&mut self, client: usize) -> io::Result<()> {
-        if let Some(output) = &mut self.active
-            && let Some(pointer) = &mut output.pointer
-        {
-            pointer.disconnect(client);
+        self.clients -= 1;
+        if let Some(active) = &mut self.active {
+            if self.clients == 0 {
+                active.pointer = None;
+            } else if let Some(pointer) = &mut active.pointer {
+                pointer.disconnect(client);
+            }
         }
         if let Some(keyboard) = &mut self.keyboard {
             keyboard.disconnect(client)?;
@@ -310,19 +332,15 @@ impl Capture {
         Ok(())
     }
 
-    fn pointer(&mut self, event: PointerEvent, queue: &Queue) {
+    fn pointer(&mut self, event: PointerEvent) {
         let Some(active) = &mut self.active else {
             return;
         };
-        let Some(manager) = &self.pointers else {
+        let Some(pointer) = &mut active.pointer else {
             return;
         };
         let buffer = active.buffer.as_ref().filter(|b| b.order.is_some());
         let Some(buffer) = buffer else { return };
-        let output = &active.output.proxy;
-        let pointer = active
-            .pointer
-            .get_or_insert_with(|| Pointer::new(manager, output, queue));
         let bounds = buffer.layout.bounds;
         pointer.handle(event, [bounds.width, bounds.height]);
     }

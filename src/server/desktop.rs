@@ -151,7 +151,7 @@ impl Frame {
         };
         let pitch = usize::from(self.bounds.width);
         let mut restore = |area: Rect| {
-            let start = usize::from(area.y) * pitch + usize::from(area.x);
+            let start = area.offset(pitch);
             let width = usize::from(area.width);
             if width == pitch {
                 let range = start..start + area.area();
@@ -252,7 +252,7 @@ impl Frame {
         for &rect in regions {
             debug_assert_eq!(rect.intersect(bounds), Some(rect));
             let width = usize::from(rect.width);
-            let start = usize::from(rect.y) * stride + usize::from(rect.x);
+            let start = rect.offset(stride);
             let source = &self.pixels[start..];
             if width == stride {
                 output.extend_from_slice(&source[..rect.area()]);

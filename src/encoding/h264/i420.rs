@@ -41,7 +41,7 @@ impl I420 {
         let luma = pitch * rows;
         let length = luma + luma / 2;
         let stride = image.pitch * 4;
-        let offset = usize::from(crop.y) * stride + usize::from(crop.x) * 4;
+        let offset = crop.offset(image.pitch) * 4;
         let rgba = &image.pixels.as_flattened()[offset..];
         let incomplete = height.is_multiple_of(2) && rgba.len() < height * stride;
         let extra = if incomplete { width * 8 } else { 0 };

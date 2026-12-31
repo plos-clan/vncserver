@@ -28,22 +28,24 @@ impl Rect {
         u32::from(self.y) + u32::from(self.height)
     }
 
+    pub(crate) fn offset(self, stride: usize) -> usize {
+        usize::from(self.y) * stride + usize::from(self.x)
+    }
+
     pub(crate) fn relative_to(self, parent: Self) -> Self {
-        Self::new(
-            self.x - parent.x,
-            self.y - parent.y,
-            self.width,
-            self.height,
-        )
+        Self {
+            x: self.x - parent.x,
+            y: self.y - parent.y,
+            ..self
+        }
     }
 
     pub(crate) fn translated(self, parent: Self) -> Self {
-        Self::new(
-            self.x + parent.x,
-            self.y + parent.y,
-            self.width,
-            self.height,
-        )
+        Self {
+            x: self.x + parent.x,
+            y: self.y + parent.y,
+            ..self
+        }
     }
 
     pub fn contains(self, x: u16, y: u16) -> bool {
@@ -92,7 +94,7 @@ impl Rect {
         })
     }
 
-    pub(crate) fn without(self, overlap: Self) -> impl Iterator<Item = Self> {
+    pub(crate) fn without(self, overlap: Self) -> impl DoubleEndedIterator<Item = Self> {
         let left = overlap.x - self.x;
         let top = overlap.y - self.y;
         let right = (self.right() - overlap.right()) as u16;

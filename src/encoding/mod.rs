@@ -15,7 +15,7 @@ pub(crate) use batch::{Batch, BatchPlan, Encoded, Fidelity, History, JpegMode};
 use compression::Algorithm;
 pub(crate) use compression::{Effort, Level, ZstdFrame};
 pub(crate) use format::PixelFormat;
-pub(crate) use h264::{FrameKind, Video, VideoCost};
+pub(crate) use h264::{FrameKind, Progress, Video, VideoCost};
 pub(crate) use h264::{Picture, VideoBudget, VideoFrame, VideoRegion};
 use layout::{Analysis, Layout};
 use planar::Planar;

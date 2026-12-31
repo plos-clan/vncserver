@@ -1,55 +1,90 @@
 use std::time::Duration;
 
 use super::writer::Page;
-use super::{DamageQueue, Flow, FrameUpdate, FrameWriter, Path, Scene, Update};
-use crate::encoding::VideoCost;
+use super::{DamageQueue, FrameWriter, Scene, Update};
+use crate::encoding::{FrameKind, Progress, VideoCost};
 use crate::frame::Rect;
-use crate::server::delivery::{Budget, SEND_INTERVAL};
+use crate::server::datagram;
+use crate::server::delivery::{Budget, Grant, PAGE_BYTES, Permit, SEND_INTERVAL};
 use crate::server::update::PageScope;
 
-pub(super) struct Limits {
-    pub(super) motion: usize,
-    pub(super) page: usize,
+pub(super) enum Path {
+    Direct(Option<Budget>),
+    Ordered(Grant),
+    Media(datagram::Plan),
+}
+
+impl Path {
+    pub(super) fn budget(&self) -> Option<Budget> {
+        match self {
+            Self::Direct(budget) => *budget,
+            Self::Ordered(grant) => Some(grant.budget),
+            Self::Media(link) => Some(link.budget),
+        }
+    }
+}
+
+pub(super) struct Feedback {
+    pub(super) rect: Rect,
+    pub(super) limit: usize,
+    pub(super) media: Option<datagram::Plan>,
+}
+
+pub(super) enum Job {
+    Render(Plan),
+    Feedback(Feedback),
+}
+
+impl Job {
+    pub(super) fn uses_media(&self) -> bool {
+        match self {
+            Self::Render(plan) => matches!(plan.path, Path::Media(_)),
+            Self::Feedback(response) => response.media.is_some(),
+        }
+    }
 }
 
 pub(super) struct Plan {
     pub(super) viewport: Rect,
     pub(super) requested: Option<Rect>,
     pub(super) refresh: Option<Rect>,
-    pub(super) budget: Option<Budget>,
     pub(super) path: Path,
     pub(super) native: bool,
-    pub(super) feedback: Option<Rect>,
+    pub(super) progress: Option<Progress>,
+    pub(super) resume: Option<Update>,
 }
 
 impl Plan {
-    pub(super) fn limits(&self, refresh: usize) -> Limits {
-        let (motion, page) = match (self.budget, self.path) {
-            (None, _) => (refresh, refresh),
-            (Some(link), Path::Ordered) => (refresh, link.burst()),
-            (Some(_), Path::Media(channel)) => (channel.key_bytes, channel.page_bytes),
-            (Some(_), Path::Limited(credit)) => (credit, credit),
+    pub(super) fn increment_limit(&self) -> usize {
+        let raw = self.viewport.area().saturating_mul(4).saturating_add(4);
+        let available = match &self.path {
+            Path::Media(link) => {
+                let tcp = link.ordered.as_ref().map_or(0, |tcp| tcp.limit);
+                link.key_bytes.max(tcp)
+            }
+            Path::Ordered(grant) if grant.permit == Permit::Video => 0,
+            Path::Ordered(grant) => grant.limit,
+            Path::Direct(budget) => budget.map_or(raw, |link| link.burst()),
         };
-        Limits {
-            motion: motion.min(refresh),
-            page: page.min(refresh),
-        }
+        available.min(raw)
     }
 
-    pub(super) fn video_limit(&self, demand: VideoCost, page: usize) -> usize {
-        let burst = self.budget.map_or(page, |link| link.burst());
-        let reserve = demand.bytes.saturating_add(page.min(demand.bytes));
-        let allowance = page.max(reserve).max(burst);
-        match self.path {
-            Path::Limited(credit) => credit.min(allowance),
-            Path::Media(channel) if channel.ordered => allowance,
-            Path::Media(channel) => channel.key_bytes.min(allowance),
-            Path::Ordered => allowance,
-        }
+    pub(super) fn video_limit(&self, demand: VideoCost) -> usize {
+        let burst = self.path.budget().map_or(PAGE_BYTES, |link| link.burst());
+        let reserve = demand.bytes.saturating_add(PAGE_BYTES.min(demand.bytes));
+        let allowance = PAGE_BYTES.max(reserve).max(burst);
+        let available = match &self.path {
+            Path::Media(link) if demand.kind == FrameKind::Recovery => {
+                link.ordered.as_ref().map_or(0, |tcp| tcp.limit)
+            }
+            Path::Ordered(grant) if grant.permit == Permit::Video => grant.limit,
+            _ => self.increment_limit(),
+        };
+        allowance.min(available)
     }
 
     fn horizon(&self) -> Duration {
-        let Some(budget) = self.budget else {
+        let Some(budget) = self.path.budget() else {
             return SEND_INTERVAL;
         };
         let frames = budget.capacity as f64 / budget.bytes.max(1) as f64;
@@ -57,10 +92,10 @@ impl Plan {
     }
 
     pub(super) fn completion(&self, bytes: usize, work: Duration) -> Duration {
-        if let Path::Media(link) = self.path {
+        if let Path::Media(link) = &self.path {
             return link.completion(bytes, work);
         }
-        let Some(budget) = self.budget else {
+        let Some(budget) = self.path.budget() else {
             return work;
         };
         let frames = bytes as f64 / budget.bytes.max(1) as f64;
@@ -68,18 +103,16 @@ impl Plan {
     }
 
     pub(super) fn desktop_limit(&self, scene: &Scene, writer: &FrameWriter) -> usize {
-        let refresh = writer.encoder.tile_limit();
-        let Some(link) = self.budget else {
-            return refresh;
+        let Some(link) = self.path.budget() else {
+            return PAGE_BYTES;
         };
-        if writer.flow == Flow::Direct && self.refresh.is_none() {
-            return refresh;
-        }
-        let allowance = match writer.flow {
-            Flow::Feedback => return link.bytes.min(refresh),
-            Flow::Stream if writer.encoder.pages => self.limits(refresh).page,
+        let allowance = match &self.path {
+            Path::Direct(_) if self.refresh.is_none() => return PAGE_BYTES,
+            Path::Media(channel) => channel.page_bytes,
+            Path::Ordered(grant) if writer.encoder.pages => grant.limit,
             _ => link.capacity,
         };
+        let allowance = allowance.min(PAGE_BYTES);
         let Some(page) = &writer.page else {
             return allowance;
         };
@@ -92,7 +125,7 @@ impl Plan {
             Update::Incremental { .. } if opening => allowance.min(link.capacity),
             _ => allowance,
         };
-        refresh.min(limit.max(writer.encoder.minimum_batch() + 4 + Page::HEADER))
+        limit.max(writer.encoder.minimum_batch() + 4 + Page::HEADER)
     }
 
     pub(super) fn resume(
@@ -109,7 +142,7 @@ impl Plan {
         let since = match kind {
             Update::Refresh => return Some(kind),
             Update::Repair => {
-                let idle = damage.pending(self.viewport).is_none();
+                let idle = !damage.pending(self.viewport);
                 return idle.then_some(kind);
             }
             Update::Incremental { since, .. } => since,
@@ -148,34 +181,10 @@ impl Plan {
                 fresh = cost.bytes;
                 encode = cost.work;
             } else {
-                fresh = fresh.min(writer.encoder.tile_limit());
+                fresh = fresh.min(PAGE_BYTES);
             }
         }
         let replace = self.completion(fresh, encode);
         (age + tail < replace).then_some(kind)
-    }
-
-    pub(super) fn prioritize_feedback(
-        &mut self,
-        writer: &FrameWriter,
-        damage: &DamageQueue,
-        available: usize,
-    ) {
-        if !writer.encoder.planar_enabled() {
-            return;
-        }
-        let bytes = self.budget.map_or(available, |b| b.bytes.min(available));
-        if bytes < FrameUpdate::MIN_BYTES + 4 {
-            return;
-        }
-        let scope = writer.page.as_ref().map(|p| p.scope);
-        if let Some(rect) = damage.take_feedback(self.viewport, bytes, scope) {
-            self.feedback = Some(rect);
-            let budget = Budget {
-                bytes,
-                capacity: bytes,
-            };
-            self.budget = Some(budget);
-        }
     }
 }

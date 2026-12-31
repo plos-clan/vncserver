@@ -11,8 +11,10 @@ use super::protocol::{FrameUpdate, ServerReply};
 use crate::encoding::VideoCost;
 
 pub(super) const SEND_INTERVAL: Duration = Duration::from_millis(40);
-const LOCAL_RTT: Duration = Duration::from_millis(10);
+pub(super) const TRANSFER_WINDOW: Duration = Duration::from_millis(400);
 pub(super) const INITIAL_SEGMENTS: usize = 10;
+pub(super) const PAGE_BYTES: usize = 192 * 1024;
+const LOCAL_RTT: Duration = Duration::from_millis(10);
 
 struct Flight {
     end: u64,
@@ -21,12 +23,25 @@ struct Flight {
     flow: Flow,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Flow {
-    #[default]
     Direct,
     Stream,
+    Refresh(u32),
     Feedback,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Permit {
+    Ready,
+    Shared,
+    Video,
+}
+
+pub(super) struct Grant {
+    pub(super) budget: Budget,
+    pub(super) permit: Permit,
+    pub(super) limit: usize,
 }
 
 #[derive(Default)]
@@ -185,6 +200,7 @@ struct Path {
     retransmits: u32,
     recovery: Option<Instant>,
     startup: Option<(Instant, f64)>,
+    refresh: Option<(u32, usize)>,
     rate: f64,
 }
 
@@ -211,11 +227,29 @@ impl Path {
     }
 }
 
+pub(super) struct Estimate {
+    pub(super) rate: f64,
+    window: usize,
+    outstanding: usize,
+    rtt: Duration,
+}
+
+impl Estimate {
+    pub(super) fn completion(&self, bytes: usize, work: Duration) -> Duration {
+        let bytes = bytes.saturating_add(ServerReply::PROBE_BYTES);
+        let backlog = Duration::from_secs_f64(self.outstanding as f64 / self.rate);
+        let transfer = Duration::from_secs_f64(bytes as f64 / self.rate);
+        let fits = bytes <= self.window.saturating_sub(self.outstanding);
+        let delay = if fits { self.rtt / 2 } else { self.rtt };
+        work.max(backlog) + transfer + delay
+    }
+}
+
 pub(super) struct Delivery {
     segment: usize,
     window: usize,
-    base_rtt: Option<Duration>,
-    confirmed: u64,
+    pub(super) base_rtt: Option<Duration>,
+    pub(super) confirmed: u64,
     flights: VecDeque<Flight>,
     path: Path,
 }
@@ -249,19 +283,17 @@ impl Delivery {
         Some(self.segment * INITIAL_SEGMENTS * 2)
     }
 
-    pub(super) fn completion(&self, bytes: usize, work: Duration) -> Option<Duration> {
+    pub(super) fn estimate(&self) -> Option<Estimate> {
         if self.path.recovering() && !self.low_delay() {
             return None;
         }
-        let horizon = self.horizon();
-        let window = self.window as f64 / horizon.as_secs_f64();
-        let rate = self.path.rate.max(window);
-        let backlog = Duration::from_secs_f64(self.outstanding() as f64 / rate);
-        let transit = work.max(backlog) + Duration::from_secs_f64(bytes as f64 / rate);
-        let pending = self.outstanding() + bytes;
-        let rtt = self.base_rtt.unwrap_or(SEND_INTERVAL);
-        let cost = if pending > self.window { rtt } else { rtt / 2 };
-        Some(transit + cost)
+        let rate = self.window as f64 / self.horizon().as_secs_f64();
+        Some(Estimate {
+            rate: self.path.rate.max(rate),
+            window: self.window,
+            outstanding: self.outstanding(),
+            rtt: self.base_rtt.unwrap_or(SEND_INTERVAL),
+        })
     }
 
     pub(super) fn drained(&self) -> bool {
@@ -318,6 +350,24 @@ impl Delivery {
         room
     }
 
+    fn window(&self, flow: Flow) -> usize {
+        let Flow::Refresh(id) = flow else {
+            return self.window;
+        };
+        let mut bytes = self.window;
+        if let Some((generation, window)) = self.path.refresh
+            && id == generation
+            && self.startup_rate().is_some()
+            && !self.path.recovering()
+        {
+            bytes = bytes.max(window);
+        }
+        if self.low_delay() {
+            return bytes;
+        }
+        bytes.min(PAGE_BYTES)
+    }
+
     pub(super) fn credit(&self, flow: Flow) -> usize {
         let Some(first) = self.flights.front() else {
             return usize::MAX;
@@ -331,25 +381,72 @@ impl Delivery {
         if first.sent.elapsed() >= self.horizon() {
             return 0;
         }
-        self.window.saturating_sub(self.outstanding())
+        self.window(flow).saturating_sub(self.outstanding())
     }
 
     pub(super) fn horizon(&self) -> Duration {
         self.base_rtt.unwrap_or_default() + SEND_INTERVAL
     }
 
-    pub(super) fn budget(&self, video: Option<VideoCost>) -> Option<Budget> {
+    fn allowance(&self, flow: Flow) -> Grant {
         let horizon = self.horizon();
-        let rate = self.window as f64 / horizon.as_secs_f64();
-        let budget = Budget::from_rate(rate, horizon);
-        let reserve = budget.bytes.clamp(Self::MIN_FRAME, self.window / 2);
-        if reserve <= self.credit(Flow::Stream) {
-            return Some(budget);
+        let window = self.window as f64 / horizon.as_secs_f64();
+        let rate = self.path.rate.clamp(window, window * 2.0);
+        let burst = Budget::from_rate(rate, horizon).burst();
+        let capacity = burst.max((rate * TRANSFER_WINDOW.as_secs_f64()) as usize);
+        let credit = self.credit(flow).saturating_sub(ServerReply::PROBE_BYTES);
+        let permit = if credit < capacity {
+            Permit::Shared
+        } else {
+            Permit::Ready
+        };
+        Grant {
+            budget: Budget::from_rate(window, horizon),
+            permit,
+            limit: capacity.min(credit),
         }
+    }
+
+    pub(super) fn increment_limit(&self) -> usize {
+        self.allowance(Flow::Stream).limit
+    }
+
+    pub(super) fn admit(
+        &self,
+        flow: Flow,
+        video: Option<VideoCost>,
+        ceiling: Option<usize>,
+    ) -> Option<Grant> {
+        let mut grant = self.allowance(flow);
+        let mut cap = ceiling.unwrap_or(usize::MAX);
+        let mut reserve = grant.budget.bytes.clamp(Self::MIN_FRAME, self.window / 2);
+        if matches!(flow, Flow::Refresh(_)) && !self.low_delay() {
+            let window = self.window(flow);
+            if window == PAGE_BYTES {
+                cap = cap.min(window / 2 - ServerReply::PROBE_BYTES);
+                reserve = reserve.min(window / 2);
+            }
+        }
+        if grant.limit < reserve - ServerReply::PROBE_BYTES {
+            return self.pipeline(grant, video?, cap);
+        }
+        if cap <= grant.limit {
+            grant.limit = cap;
+            grant.permit = Permit::Ready;
+        }
+        Some(grant)
+    }
+
+    fn pipeline(&self, mut grant: Grant, video: VideoCost, cap: usize) -> Option<Grant> {
+        let demand = video.bytes.checked_add(4 + FrameUpdate::VIDEO_HEADER)?;
         let flight = self.flights.front()?;
-        let ready = self.flights.len() == 1 && flight.flow == Flow::Stream;
-        let fits = video?.bytes <= self.headroom()?;
-        (ready && fits).then_some(budget)
+        if self.flights.len() != 1 || flight.flow != Flow::Stream {
+            return None;
+        }
+        let room = self.headroom()?.checked_sub(ServerReply::PROBE_BYTES)?;
+        grant.limit = room.min(cap);
+        grant.permit = Permit::Video;
+        (demand <= grant.limit).then_some(grant)
     }
 
     fn outstanding(&self) -> usize {
@@ -392,19 +489,37 @@ impl Delivery {
     }
 
     fn measure_capacity(&mut self, sample: &Transport, flight: &Flight, bytes: usize) {
-        self.path.spare = None;
         if !sample.responsive() || sample.rate == 0 {
             return;
         }
-        let retries = sample.retransmits.saturating_sub(self.path.retransmits);
-        let lost = (retries as usize).saturating_mul(self.segment);
         let horizon = sample.rtt + SEND_INTERVAL;
         let capacity = (sample.rate as f64 * horizon.as_secs_f64()) as usize;
-        if bytes < self.segment || lost > bytes / 16 || capacity / 2 < bytes {
+        if bytes < self.segment || capacity / 2 < bytes {
             return;
         }
         let lifetime = flight.sent.elapsed().max(horizon) * 3;
         self.path.spare = Some((Instant::now() + lifetime, capacity / 2));
+    }
+
+    fn target_window(
+        &self,
+        flight: &Flight,
+        delivered: usize,
+        span: Duration,
+        transport: &Transport,
+    ) -> f64 {
+        let horizon = self.horizon();
+        let ratio = horizon.div_duration_f64(span);
+        let backed_up = transport.rate != 0 && transport.backed_up();
+        let target = if backed_up || ratio < 1.0 {
+            flight.outstanding as f64 * ratio
+        } else {
+            self.window as f64 + delivered as f64 * (ratio - 1.0).min(1.0)
+        };
+        if transport.rate == 0 || transport.app_limited && !backed_up {
+            return target;
+        }
+        target.min(transport.rate as f64 * horizon.as_secs_f64())
     }
 
     fn measure(&mut self, flight: Flight, delivered: usize, transport: Transport) {
@@ -415,17 +530,20 @@ impl Delivery {
             transport.rtt.min(rtt)
         };
         let base = self.base_rtt.unwrap_or(sample);
-        self.base_rtt = Some(Budget::baseline(base, sample));
-        if flight.flow == Flow::Stream {
-            self.measure_capacity(&transport, &flight, delivered);
-        }
-        let clean = transport.retransmits == self.path.retransmits;
+        let baseline = Budget::baseline(base, sample);
+        self.base_rtt = Some(baseline);
+        let retries = transport.retransmits.saturating_sub(self.path.retransmits);
+        let lost = (retries as usize).saturating_mul(self.segment);
+        let allowance = self.window(flight.flow);
         self.path.observe(&transport, self.horizon());
-        if flight.flow != Flow::Stream {
+        self.path.refresh = None;
+        if !matches!(flight.flow, Flow::Stream | Flow::Refresh(_)) {
             return;
         }
-        if clean && transport.queued == 0 {
-            self.observe_startup(delivered, rtt.saturating_sub(base));
+        self.path.spare = None;
+        if transport.queued == 0 && lost <= delivered / 16 {
+            self.measure_capacity(&transport, &flight, delivered);
+            self.observe_startup(delivered - lost, rtt.saturating_sub(base));
         }
         if self.low_delay() && !transport.responsive() && rtt > base + SEND_INTERVAL {
             self.window = self.segment * INITIAL_SEGMENTS;
@@ -435,26 +553,36 @@ impl Delivery {
         if flight.outstanding < self.window / 2 {
             return;
         }
-        let horizon = self.horizon();
-        let window = self.window as f64;
-        let rate = transport.rate as f64;
-        let backed_up = rate > 0.0 && transport.backed_up();
         let span = if self.headroom().is_some() {
             sample
         } else {
             rtt
         };
-        let ratio = horizon.div_duration_f64(span);
-        let mut estimate = if backed_up || ratio < 1.0 {
-            flight.outstanding as f64 * ratio
-        } else {
-            window + delivered as f64 * (ratio - 1.0).min(1.0)
+        let estimate = self.target_window(&flight, delivered, span, &transport);
+        let smooth = |current: usize, target: f64| {
+            let before = current as f64;
+            let weight = (delivered as f64 / before).min(1.0) * 0.5;
+            (before + weight * (target - before)) as usize
         };
-        if rate > 0.0 && (!transport.app_limited || backed_up) {
-            estimate = estimate.min(rate * horizon.as_secs_f64());
+        let minimum = self.segment.max(2 * Self::MIN_FRAME);
+        self.window = smooth(self.window, estimate).max(minimum);
+        let Flow::Refresh(generation) = flight.flow else {
+            return;
+        };
+        if lost != 0 || self.path.recovering() {
+            return;
         }
-        let weight = (delivered as f64 / window).min(1.0) * 0.5;
-        let smoothed = window + weight * (estimate - window);
-        self.window = (smoothed as usize).max(self.segment.max(2 * Self::MIN_FRAME));
+        let Some(rate) = self.startup_rate() else {
+            return;
+        };
+        let next = if transport.queued == 0 {
+            let transit = rate * baseline.as_secs_f64();
+            let burst = (rate * SEND_INTERVAL.as_secs_f64()).max(delivered as f64);
+            let cap = allowance.saturating_add(delivered);
+            smooth(allowance, (transit + burst).min(cap as f64))
+        } else {
+            allowance.saturating_sub(transport.queued as usize)
+        };
+        self.path.refresh = Some((generation, next));
     }
 }

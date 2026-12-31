@@ -1,4 +1,4 @@
-use bytes::{BufMut, Bytes};
+use bytes::{BufMut, Bytes, BytesMut};
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
@@ -7,23 +7,26 @@ use tokio::net::tcp::WriteHalf;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tokio::sync::mpsc;
 
-use super::datagram::OFFER_BYTES;
+use super::audit::Timeline;
+use super::datagram::{Channel, OFFER_BYTES};
 use super::delivery::Flow;
 use super::protocol::ServerReply;
-use super::render::{FrameWriter, Renderer, Scheduler};
+use super::render::{Renderer, Scheduler};
 
-pub(super) struct UpdateSender<'a> {
+pub(super) struct UpdateSender<'a, 'session> {
     writer: WriteHalf<'a>,
-    scheduler: Arc<Scheduler>,
+    scheduler: &'a Arc<Scheduler>,
     replies: mpsc::Receiver<ServerReply>,
     clipboard: Receiver<Bytes>,
+    timeline: &'a mut Timeline<'session>,
 }
 
-impl<'a> UpdateSender<'a> {
+impl<'a, 'session> UpdateSender<'a, 'session> {
     pub(super) fn new(
         writer: WriteHalf<'a>,
-        scheduler: Arc<Scheduler>,
+        scheduler: &'a Arc<Scheduler>,
         clipboard: Receiver<Bytes>,
+        timeline: &'a mut Timeline<'session>,
     ) -> (Self, mpsc::Sender<ServerReply>) {
         let (sender, replies) = mpsc::channel(1);
         let updates = Self {
@@ -31,21 +34,14 @@ impl<'a> UpdateSender<'a> {
             scheduler,
             replies,
             clipboard,
+            timeline,
         };
         (updates, sender)
     }
 
-    pub(super) async fn run(mut self, renderer: Box<Renderer>) -> io::Result<()> {
-        let scheduler = self.scheduler.clone();
-        tokio::select! {
-            result = self.serve(renderer) => result,
-            stopped = scheduler.pace() => stopped,
-        }
-    }
-
-    async fn serve(&mut self, mut renderer: Box<Renderer>) -> io::Result<()> {
+    pub(super) async fn run(mut self, mut renderer: Box<Renderer>) -> io::Result<()> {
         loop {
-            let changed = self.scheduler.changed(&mut renderer);
+            let changed = self.scheduler.changed(&renderer);
             tokio::select! {
                 Some(reply) = self.replies.recv() => self.write_reply(reply).await?,
                 packet = self.clipboard.recv() => self.clipboard(packet).await?,
@@ -63,20 +59,33 @@ impl<'a> UpdateSender<'a> {
     }
 
     async fn update(&mut self, renderer: Box<Renderer>) -> io::Result<Box<Renderer>> {
+        let start = Instant::now();
         let mut renderer = self.scheduler.clone().run(renderer).await?;
-        let frame = &mut renderer.writer;
-        if let Some(data) = renderer.transmission.take() {
-            let mut media = self.scheduler.media.lock().unwrap();
-            media.enqueue(data, &mut frame.output);
-            self.scheduler.packets.notify_one();
-            return Ok(renderer);
-        }
-        if frame.output.is_empty() {
-            return Ok(renderer);
-        }
-        self.prepare_write(frame).await?;
-        self.writer.write_all(&frame.output).await?;
-        Ok(renderer)
+        let mut stages = std::mem::take(&mut renderer.stages);
+        let work = stages.capture + stages.encode;
+        stages.queue = start.elapsed().saturating_sub(work);
+        let start = Instant::now();
+        let output = &mut renderer.writer.output;
+        let sent = match renderer.writer.emission.take() {
+            None => Ok(()),
+            Some(Channel::Media(data)) => {
+                stages.bytes = data.length;
+                let mut media = self.scheduler.media.lock().unwrap();
+                let (stamp, pacing) = media.enqueue(data, output);
+                stages.media = Some(stamp);
+                stages.pacing = pacing;
+                self.scheduler.packets.notify_one();
+                Ok(())
+            }
+            Some(Channel::Ordered(flow)) => {
+                self.prepare(flow, output).await?;
+                stages.bytes = output.len();
+                self.writer.write_all(output).await
+            }
+        };
+        stages.send = start.elapsed();
+        self.timeline.observe(stages);
+        sent.map(|_| renderer)
     }
 
     async fn next_reply(&mut self, flow: Flow, bytes: usize) -> Option<ServerReply> {
@@ -96,9 +105,8 @@ impl<'a> UpdateSender<'a> {
         }
     }
 
-    async fn prepare_write(&mut self, frame: &mut FrameWriter) -> io::Result<()> {
-        let flow = frame.flow;
-        let bytes = frame.output.len();
+    async fn prepare(&mut self, flow: Flow, output: &mut BytesMut) -> io::Result<()> {
+        let bytes = output.len();
         let mut ends = 0;
         while let Some(reply) = self.next_reply(flow, bytes).await {
             if matches!(reply, ServerReply::End) {
@@ -110,9 +118,9 @@ impl<'a> UpdateSender<'a> {
         if flow != Flow::Direct {
             let mut delivery = self.scheduler.delivery.lock().unwrap();
             let end = delivery.checkpoint(flow, bytes, Instant::now());
-            frame.output.extend_from_slice(&ServerReply::probe(end));
+            output.extend_from_slice(&ServerReply::probe(end));
         }
-        frame.output.put_bytes(ServerReply::END_CONTINUOUS, ends);
+        output.put_bytes(ServerReply::END_CONTINUOUS, ends);
         Ok(())
     }
 

@@ -1,17 +1,17 @@
-use std::io::{self, Result};
+use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::sleep_until;
 
-use super::{Plan, Renderer};
-use crate::encoding::{PixelFormat, Selection, VideoBudget};
+use super::plan::Job;
+use super::{Channel, Feedback, FrameUpdate, FrameWriter, Path, Plan, Renderer};
+use crate::encoding::{PixelFormat, Progress, Selection, VideoBudget};
 use crate::frame::Rect;
 use crate::server::damage::{DamageQueue, Interaction};
-use crate::server::datagram::{self, DeliveryRoute, Media, Path, Traffic};
+use crate::server::datagram::{self, DeliveryRoute, Media, Traffic};
 use crate::server::delivery::{Budget, Delivery, Flow, Transport};
-use crate::server::delta::Delta;
 use crate::server::desktop::Subscription;
 use crate::server::protocol::{Capabilities, DisplayCommand, ServerReply};
 
@@ -36,9 +36,9 @@ struct Pending {
 }
 
 impl Pending {
-    fn configure(&mut self, renderer: &mut Renderer, damage: &DamageQueue) {
+    fn configure(&mut self, renderer: &mut Renderer, damage: &DamageQueue) -> bool {
         if self.format.is_none() && self.encodings.is_none() {
-            return;
+            return false;
         }
         let bounds = renderer.scene.delta.bounds;
         renderer.reset(bounds);
@@ -47,6 +47,7 @@ impl Pending {
             .writer
             .encoder
             .configure(self.format.take(), self.encodings.take());
+        true
     }
 
     fn viewport(&self) -> Option<Rect> {
@@ -67,7 +68,26 @@ impl Pending {
         }
     }
 
-    fn resize(&mut self, renderer: &mut Renderer, bounds: Rect) -> Result<()> {
+    fn on_demand(&mut self, view: Rect, bounds: Rect, writer: &FrameWriter) -> Job {
+        let direct = self.direct.take();
+        let native = direct.as_ref().is_some_and(Transport::responsive);
+        let incremental = self.refresh.is_none();
+        let budget = direct
+            .filter(|_| incremental || writer.encoder.pages)
+            .and_then(|sample| Budget::on_demand(sample, incremental));
+        let plan = Plan {
+            viewport: view,
+            requested: self.request,
+            refresh: self.refresh.and_then(|rect| rect.intersect(bounds)),
+            path: Path::Direct(budget),
+            progress: None,
+            native,
+            resume: None,
+        };
+        Job::Render(plan)
+    }
+
+    fn resize(&mut self, renderer: &mut Renderer, bounds: Rect) -> io::Result<()> {
         if !self.supports_resize {
             return Err(io::Error::other("desktop resize not negotiated"));
         }
@@ -88,7 +108,7 @@ impl Pending {
         enabled: bool,
         region: Rect,
         start: impl FnOnce(),
-    ) -> Result<Option<ServerReply>> {
+    ) -> io::Result<Option<ServerReply>> {
         if matches!(self.continuous, Continuous::Unsupported) {
             let kind = io::ErrorKind::InvalidData;
             return Err(io::Error::new(kind, "continuous updates not negotiated"));
@@ -137,17 +157,6 @@ pub(super) enum Wait {
     Changes(Rect),
     Credit(Option<Instant>),
     Media,
-}
-
-impl Wait {
-    fn deadline(self, media: &Media, delta: &Delta) -> Option<Instant> {
-        let due = match self {
-            Wait::Changes(viewport) => delta.deadline(viewport),
-            Wait::Credit(until) => until,
-            _ => None,
-        };
-        due.into_iter().chain(media.expiry()).min()
-    }
 }
 
 pub(in crate::server) struct Scheduler {
@@ -207,7 +216,7 @@ impl Scheduler {
         command: DisplayCommand,
         offer: Option<[u8; datagram::OFFER_BYTES]>,
         transport: impl FnOnce() -> Transport,
-    ) -> Result<Option<ServerReply>> {
+    ) -> io::Result<Option<ServerReply>> {
         let mut pending = self.pending.lock().expect("client control");
         use DisplayCommand::*;
         let reply = match command {
@@ -255,40 +264,57 @@ impl Scheduler {
         }
     }
 
-    pub(in crate::server) async fn changed(&self, renderer: &mut Renderer) {
-        if matches!(renderer.wait, Wait::Screen) {
-            self.source.damage.notify.notified().await;
-            return;
-        }
-        let changes = matches!(renderer.wait, Wait::Changes(_));
-        if changes && renderer.writer.page.is_some() {
-            return;
-        }
-        let deadline = {
-            let media = self.media.lock().unwrap();
-            if matches!(renderer.wait, Wait::Media) && !media.pending() {
-                return;
-            }
-            renderer.wait.deadline(&media, &renderer.scene.delta)
+    pub(in crate::server) fn changed<'a>(
+        &'a self,
+        renderer: &Renderer,
+    ) -> impl Future<Output = ()> + 'a {
+        let page = renderer.writer.page.is_some();
+        let wait = renderer.wait;
+        let due = match wait {
+            Wait::Changes(view) if !page => renderer.scene.delta.deadline(view),
+            Wait::Credit(until) => until,
+            _ => None,
         };
-        let timer = async {
-            match deadline {
-                Some(at) => sleep_until(at.into()).await,
-                None => std::future::pending().await,
-            }
+        self.wait(wait, page, due)
+    }
+
+    async fn wait(&self, wait: Wait, page: bool, due: Option<Instant>) {
+        let damage = &self.source.damage;
+        let changes = match wait {
+            Wait::Screen => return damage.notify.notified().await,
+            Wait::Changes(view) if page || damage.pending(view) => return,
+            Wait::Changes(_) => true,
+            Wait::Media => page,
+            _ => false,
         };
-        tokio::select! {
-            () = self.source.damage.wake.notified() => {}
-            () = self.credit.notified() => {}
-            () = self.source.damage.notify.notified(), if changes => {}
-            () = timer => {}
+        let blocked = matches!(wait, Wait::Credit(_) | Wait::Media);
+        loop {
+            let deadline = {
+                let media = self.media.lock().unwrap();
+                if matches!(wait, Wait::Media) && !media.blocked(None) {
+                    return;
+                }
+                due.into_iter().chain(media.expiry()).min()
+            };
+            let timer = async {
+                match deadline {
+                    Some(at) => sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = damage.wake.notified() => return,
+                () = damage.notify.notified(), if changes => return,
+                () = timer => return,
+                () = self.credit.notified() => if blocked { return },
+            }
         }
     }
 
     pub(in crate::server) async fn run(
         self: Arc<Self>,
         mut job: Box<Renderer>,
-    ) -> Result<Box<Renderer>> {
+    ) -> io::Result<Box<Renderer>> {
         let area = job.scene.delta.bounds.area();
         let permits = VideoBudget::parallelism(area, *super::WORKERS);
         let workers = self.workers.clone();
@@ -302,12 +328,14 @@ impl Scheduler {
         .map_err(io::Error::other)?
     }
 
-    fn advance(&self, renderer: &mut Renderer) -> Result<()> {
+    fn advance(&self, renderer: &mut Renderer) -> io::Result<()> {
         renderer.writer.output.clear();
-        renderer.writer.flow = Flow::Direct;
+        let start = Instant::now();
         self.snapshot(renderer)?;
-        if !renderer.writer.output.is_empty() {
-            let lost = self.media.lock().unwrap().desktop();
+        let stages = &mut renderer.stages;
+        stages.encode = start.elapsed().saturating_sub(stages.capture);
+        if matches!(renderer.writer.emission, Some(Channel::Ordered(_))) {
+            let lost = self.media.lock().unwrap().queue.desktop();
             if let Some(lost) = lost {
                 renderer.recover(lost, &self.source.damage);
             }
@@ -315,58 +343,62 @@ impl Scheduler {
         Ok(())
     }
 
-    fn expire(&self, renderer: &mut Renderer) -> bool {
+    fn expire(&self, renderer: &mut Renderer, pending: &Pending) -> bool {
+        let credit = || {
+            let active = matches!(pending.continuous, Continuous::Active(_));
+            let streaming = active && pending.request.is_none();
+            streaming.then(|| self.delivery.lock().unwrap().increment_limit())
+        };
         let mut media = self.media.lock().unwrap();
-        let writer = &mut renderer.writer;
-        let expired = media.expire(&mut writer.output, writer.encoder.tile_limit());
+        let expired = media.expire(&mut renderer.writer.output, credit);
         drop(media);
-        if let Some(lost) = expired {
+        let Some(recovery) = expired else {
+            return false;
+        };
+        renderer.stages.recovery = Some((recovery.sequence, recovery.reason));
+        if let Some(lost) = recovery.lost {
             renderer.recover(lost, &self.source.damage);
-        }
-        if renderer.writer.output.is_empty() {
             return false;
         }
-        renderer.writer.flow = Flow::Stream;
+        renderer.writer.emission = Some(Channel::Ordered(Flow::Stream));
         true
     }
 
-    fn snapshot(&self, renderer: &mut Renderer) -> Result<()> {
+    fn snapshot(&self, renderer: &mut Renderer) -> io::Result<()> {
         let damage = &self.source.damage;
         let screen = self.source.surface.blocking_read();
         let bounds = screen.frame.as_ref().map(|frame| frame.bounds);
         if damage.take_reset(bounds) {
-            self.media.lock().unwrap().discard();
+            self.media.lock().unwrap().queue.clear();
             renderer.reset(renderer.scene.delta.bounds);
-        } else if self.expire(renderer) {
-            return Ok(());
         }
         let Some(frame) = &screen.frame else {
             renderer.wait = Wait::Screen;
             return Ok(());
         };
-        let Some(plan) = self.plan(renderer, frame.bounds)? else {
+        let Some(job) = self.plan(renderer, frame.bounds)? else {
             return Ok(());
         };
-        if !matches!(plan.path, Path::Media(_)) {
-            let discarded = self.media.lock().unwrap().discard();
-            if let Some(region) = discarded {
-                renderer.recover(region, damage);
+        let start = Instant::now();
+        let plan = match job {
+            Job::Render(plan) => plan,
+            Job::Feedback(feedback) => {
+                renderer.feedback.clear();
+                frame.append_regions(&[feedback.rect], &mut renderer.feedback);
+                renderer.stages.capture = start.elapsed();
+                drop(screen);
+                return renderer.respond(feedback, damage);
             }
-        }
-        if let Some(rect) = plan.feedback {
-            renderer.feedback.clear();
-            frame.append_regions(&[rect], &mut renderer.feedback);
-            drop(screen);
-            return renderer.respond(rect, &plan, damage);
-        }
-        let resume = plan.resume(&renderer.scene, &renderer.writer, damage);
-        let capture = if let Some(capture) = resume {
-            capture
-        } else {
-            let job = renderer.capture(damage, &plan);
-            let scene = &mut renderer.scene;
-            frame.snapshot(job, &scene.regions, &mut scene.pixels);
-            job
+        };
+        let capture = match plan.resume {
+            Some(update) => update,
+            None => {
+                let update = renderer.capture(damage, &plan);
+                let scene = &mut renderer.scene;
+                frame.snapshot(update, &scene.regions, &mut scene.pixels);
+                renderer.stages.capture = start.elapsed();
+                update
+            }
         };
         drop(screen);
         if !renderer.scene.regions.is_empty() {
@@ -375,8 +407,7 @@ impl Scheduler {
         if renderer.writer.page.is_none() {
             renderer.scene.pixels.reset();
         }
-        if renderer.writer.output.is_empty()
-            && renderer.transmission.is_none()
+        if renderer.writer.emission.is_none()
             && let Some(requested) = plan.requested
         {
             self.pending.lock().unwrap().request(requested, true);
@@ -385,9 +416,14 @@ impl Scheduler {
         Ok(())
     }
 
-    fn plan(&self, renderer: &mut Renderer, bounds: Rect) -> Result<Option<Plan>> {
-        renderer.wait = Wait::Request;
+    fn plan(&self, renderer: &mut Renderer, bounds: Rect) -> io::Result<Option<Job>> {
         let mut pending = self.pending.lock().expect("client control");
+        if pending.configure(renderer, &self.source.damage) {
+            self.media.lock().unwrap().queue.clear();
+        } else if self.expire(renderer, &pending) {
+            return Ok(None);
+        }
+        renderer.wait = Wait::Request;
         let Some(region) = pending.viewport() else {
             return Ok(None);
         };
@@ -395,102 +431,123 @@ impl Scheduler {
             pending.resize(renderer, bounds)?;
             return Ok(None);
         }
-        pending.configure(renderer, &self.source.damage);
         let Some(viewport) = region.intersect(bounds) else {
             return Ok(None);
         };
-        let direct = pending.direct.take();
-        let native = direct.as_ref().is_some_and(Transport::responsive);
-        let incremental = pending.refresh.is_none();
-        let budget = direct
-            .filter(|_| incremental || renderer.writer.encoder.pages)
-            .and_then(|sample| Budget::on_demand(sample, incremental));
-        let mut plan = Plan {
-            viewport,
-            requested: pending.request,
-            refresh: pending.refresh.and_then(|rect| rect.intersect(bounds)),
-            budget,
-            path: Path::Ordered,
-            feedback: None,
-            native,
-        };
-        if matches!(pending.continuous, Continuous::Active(_)) {
+        let active = matches!(pending.continuous, Continuous::Active(_));
+        if active {
             renderer.wait = Wait::Changes(viewport);
-            if incremental && !self.admit(renderer, &mut plan) {
-                return Ok(None);
+        }
+        let mut job = if active && pending.refresh.is_none() {
+            pending.direct = None;
+            match self.admit(renderer, viewport, pending.request) {
+                Ok(job) => job,
+                Err(wait) => {
+                    renderer.wait = wait;
+                    return Ok(None);
+                }
+            }
+        } else {
+            pending.on_demand(viewport, bounds, &renderer.writer)
+        };
+        let damage = &self.source.damage;
+        if !job.uses_media() {
+            let lost = self.media.lock().unwrap().queue.discard();
+            if let Some(lost) = lost {
+                renderer.recover(lost, damage);
+            }
+            if let Job::Render(plan) = &mut job {
+                plan.resume = plan.resume(&renderer.scene, &renderer.writer, damage);
             }
         }
         pending.request = None;
         pending.refresh = None;
-        Ok(Some(plan))
+        Ok(Some(job))
     }
 
-    fn admit(&self, renderer: &mut Renderer, plan: &mut Plan) -> bool {
-        let viewport = plan.viewport;
-        let changes = self.source.damage.pending(viewport);
-        let writer = &mut renderer.writer;
-        let video = writer
-            .encoder
-            .video
-            .as_ref()
-            .zip(changes)
-            .filter(|_| writer.page.is_none())
-            .and_then(|(codec, region)| codec.demand(region));
-        let independent = writer.encoder.independent() && plan.requested.is_none();
-        let switch = independent && writer.encoder.pages;
-        let traffic = if !switch {
-            None
-        } else if let Some(cost) = video {
-            Some(Traffic::Video(cost))
-        } else if changes.is_none() && renderer.scene.delta.deadline(viewport).is_some() {
-            Some(Traffic::Repair)
-        } else if writer.page.is_some() {
-            Some(Traffic::Bulk)
-        } else {
-            Some(Traffic::Interactive)
+    fn admit(
+        &self,
+        renderer: &Renderer,
+        viewport: Rect,
+        requested: Option<Rect>,
+    ) -> Result<Job, Wait> {
+        let damage = &self.source.damage;
+        let writer = &renderer.writer;
+        let independent = writer.encoder.independent() && requested.is_none();
+        let scope = writer.page.as_ref().map(|page| page.scope);
+        let changes = damage.inspect(viewport, scope.map(|s| s.kind));
+        let traffic = renderer.traffic(viewport, changes.region);
+        let video = match traffic {
+            Traffic::Video(cost) => Some(cost),
+            _ => None,
         };
-        let delivery = self.delivery.lock().unwrap();
         let mut media = self.media.lock().unwrap();
-        let route = match traffic {
-            Some(traffic) => media.route(&delivery, traffic),
-            None => DeliveryRoute::Ready(Path::Ordered),
-        };
-        plan.path = match route {
-            DeliveryRoute::Ready(path) => path,
-            DeliveryRoute::Draining(until) => {
-                renderer.wait = Wait::Credit(Some(until));
-                return false;
-            }
-        };
-        let (blocked, room) = match plan.path {
-            Path::Media(channel) => {
-                plan.native = delivery.low_delay() && media.responsive();
-                plan.budget = Some(channel.budget);
-                let overlap = video.is_some_and(|cost| media.can_pipeline(cost));
-                let blocked = (media.pending() && !overlap).then_some(Wait::Media);
-                (blocked, media.feedback_window())
-            }
-            Path::Ordered | Path::Limited(_) => {
-                plan.native = delivery.low_delay();
-                plan.budget = delivery.budget(video);
-                let blocked = plan.budget.is_none().then_some(Wait::Credit(None));
-                let credit = delivery.feedback_window();
-                (blocked, credit.saturating_sub(ServerReply::PROBE_BYTES))
-            }
-        };
-        drop(media);
-        drop(delivery);
-        if independent {
-            plan.prioritize_feedback(writer, &self.source.damage, room);
-        }
-        if plan.feedback.is_some() {
-            writer.flow = Flow::Feedback;
-        } else if let Some(reason) = blocked {
-            renderer.wait = reason;
-            return false;
+        let delivery = self.delivery.lock().unwrap();
+        let route = if independent && writer.encoder.pages {
+            media.route(&delivery, traffic)
         } else {
-            writer.flow = Flow::Stream;
+            DeliveryRoute::Ordered(None)
+        };
+        let mut native = delivery.low_delay();
+        let (path, blocked) = match route {
+            DeliveryRoute::Draining(until) => return Err(Wait::Credit(Some(until))),
+            DeliveryRoute::Media(link) => {
+                native &= media.responsive();
+                (Some(Path::Media(link)), media.blocked(video))
+            }
+            DeliveryRoute::Ordered(ceiling) => {
+                let grant = delivery.admit(writer.stream(), video, ceiling);
+                (grant.map(Path::Ordered), false)
+            }
+        };
+        let priority = changes.priority && independent && writer.encoder.planar_enabled();
+        let room = match &path {
+            _ if !priority => 0,
+            Some(Path::Media(_)) => media.queue.feedback_window(),
+            _ => delivery
+                .feedback_window()
+                .saturating_sub(ServerReply::PROBE_BYTES),
+        };
+        let settled = delivery.drained() && media.queue.first().is_none();
+        let progress = settled.then_some(Progress {
+            ordered: delivery.confirmed,
+            media: media.queue.decoded,
+        });
+        drop(delivery);
+        drop(media);
+        let budget = path.as_ref().and_then(Path::budget);
+        let limit = budget.map_or(room, |b| b.bytes.min(room));
+        if limit >= FrameUpdate::MIN_BYTES + 4
+            && let Some(rect) = damage.take_feedback(viewport, limit, scope)
+        {
+            let media = match path {
+                Some(Path::Media(link)) => Some(link),
+                _ => None,
+            };
+            let feedback = Feedback { rect, limit, media };
+            return Ok(Job::Feedback(feedback));
         }
-        true
+        let mut plan = Plan {
+            viewport,
+            requested,
+            progress,
+            path: path.ok_or(Wait::Credit(None))?,
+            native,
+            refresh: None,
+            resume: None,
+        };
+        if matches!(plan.path, Path::Media(_)) && writer.page.is_some() {
+            plan.resume = plan.resume(&renderer.scene, writer, damage);
+            if plan.resume.is_none() {
+                let mut media = self.media.lock().unwrap();
+                if media.queue.withdraw(writer.generation) {
+                    return Ok(Job::Render(plan));
+                }
+            }
+        }
+        if blocked {
+            return Err(Wait::Media);
+        }
+        Ok(Job::Render(plan))
     }
 }

@@ -3,9 +3,7 @@ use std::time::{Duration, Instant};
 
 use super::feedback::Report;
 use super::{MTU, TIMEOUT};
-use crate::server::delivery::{Budget, INITIAL_SEGMENTS};
-
-const SAMPLE_PERIOD: Duration = Duration::from_millis(40);
+use crate::server::delivery::{Budget, INITIAL_SEGMENTS, SEND_INTERVAL};
 
 #[derive(Default)]
 pub(super) struct Transmission {
@@ -44,26 +42,24 @@ pub(super) struct Meter {
     pub(super) rate: f64,
     pub(super) rtt: Duration,
     pub(super) baseline: Duration,
-    pub(super) probe_after: Instant,
+    pub(super) probe_after: Option<Instant>,
     pub(super) demand: usize,
     pub(super) processing: Duration,
     recent: [Duration; 2],
     retired: VecDeque<Probe>,
-    pub(super) confirmed: u64,
 }
 
 impl Default for Meter {
     fn default() -> Self {
         Self {
             rate: Self::INITIAL_RATE,
-            rtt: SAMPLE_PERIOD,
+            rtt: SEND_INTERVAL,
             baseline: Duration::MAX,
-            probe_after: Instant::now(),
+            probe_after: None,
             demand: 0,
             processing: Duration::ZERO,
             recent: [Duration::ZERO; 2],
             retired: VecDeque::new(),
-            confirmed: 0,
         }
     }
 }
@@ -71,21 +67,18 @@ impl Default for Meter {
 impl Meter {
     pub(super) const INITIAL_WINDOW: usize = INITIAL_SEGMENTS * MTU;
     pub(super) const INITIAL_RATE: f64 = Self::FLOOR * INITIAL_SEGMENTS as f64;
-    pub(super) const FLOOR: f64 = MTU as f64 / SAMPLE_PERIOD.as_secs_f64();
+    pub(super) const FLOOR: f64 = MTU as f64 / SEND_INTERVAL.as_secs_f64();
 
     pub(super) fn responsive(&self) -> bool {
         self.baseline != Duration::MAX
-            && self.rtt <= self.baseline + SAMPLE_PERIOD / 4
+            && self.rtt <= self.baseline + SEND_INTERVAL / 4
             && self.rate >= Self::INITIAL_RATE * 2.0
     }
 
-    pub(super) fn seed(&mut self, rate: f64) {
-        let safe = rate * 0.85;
-        self.rate = if safe >= Self::INITIAL_RATE * 1.75 {
-            safe.min(Self::INITIAL_RATE * 3.0)
-        } else {
-            Self::INITIAL_RATE
-        };
+    pub(super) fn seed(&mut self, rate: f64, rtt: Option<Duration>) {
+        let sample = rtt.unwrap_or(SEND_INTERVAL);
+        self.rtt = sample.clamp(SEND_INTERVAL, SEND_INTERVAL * 3);
+        self.rate = rate.clamp(Self::INITIAL_RATE, Self::INITIAL_RATE * 3.0);
     }
 
     pub(super) fn limit(&mut self, capacity: f64, now: Instant) {
@@ -93,21 +86,20 @@ impl Meter {
             return;
         }
         let hold = if capacity * 1.25 < self.rate {
-            self.rtt.max(SAMPLE_PERIOD) * 3
+            self.rtt.max(SEND_INTERVAL) * 3
         } else {
             Duration::ZERO
         };
         self.rate = capacity.max(Self::FLOOR);
-        self.probe_after = self.probe_after.max(now + hold);
+        let after = self.probe_after.get_or_insert(now);
+        *after = (*after).max(now + hold);
     }
 
     pub(super) fn advance(&mut self) {
         self.retired.clear();
-        self.confirmed = 0;
     }
 
     pub(super) fn retire(&mut self, sequence: u64, wire: Transmission) {
-        self.confirmed = sequence;
         self.demand = self.demand.midpoint(wire.source);
         let (Some(first), Some(sent)) = (wire.first, wire.last_source) else {
             return;
@@ -115,7 +107,7 @@ impl Meter {
         if wire.repairs != 0 {
             return;
         }
-        let limit = TIMEOUT.as_millis() / SAMPLE_PERIOD.as_millis();
+        let limit = TIMEOUT.as_millis() / SEND_INTERVAL.as_millis();
         if self.retired.len() >= limit as usize {
             self.retired.pop_front();
         }
@@ -128,9 +120,6 @@ impl Meter {
     }
 
     fn sample(&mut self, report: &Report<'_>) -> Option<Sample> {
-        if report.ack > self.confirmed {
-            return None;
-        }
         let skipped = self.retired.partition_point(|p| p.sequence < report.ack);
         self.retired.drain(..skipped);
         if self.retired.front()?.sequence != report.ack {
@@ -144,18 +133,21 @@ impl Meter {
         let span = probe.span.max(report.span);
         let loaded = probe.bytes >= Self::INITIAL_WINDOW / 2;
         let throughput = |time: Duration| probe.bytes as f64 / time.as_secs_f64();
-        let capacity = loaded.then(|| throughput(span.max(SAMPLE_PERIOD / 4)));
+        let capacity = loaded.then(|| {
+            self.probe_after.get_or_insert(probe.sent);
+            throughput(span.max(SEND_INTERVAL / 4))
+        });
         Some(Sample {
             sent: probe.sent,
             elapsed,
-            rate: throughput(span.max(SAMPLE_PERIOD)),
+            rate: throughput(span.max(SEND_INTERVAL)),
             capacity,
-            stretched: report.span > probe.span + SAMPLE_PERIOD / 4,
+            stretched: report.span > probe.span + SEND_INTERVAL / 4,
         })
     }
 
     fn filter_rtt(&mut self, elapsed: Duration) -> Option<Duration> {
-        let current = elapsed.clamp(Duration::from_millis(1), SAMPLE_PERIOD * 6);
+        let current = elapsed.clamp(Duration::from_millis(1), SEND_INTERVAL * 6);
         let [older, previous] = self.recent;
         self.recent = [previous, current];
         if older.is_zero() {
@@ -171,10 +163,10 @@ impl Meter {
         let Some(capacity) = timing.capacity else {
             return measured;
         };
-        if queued > SAMPLE_PERIOD / 4 || capacity < self.rate * 0.9 {
+        if queued > SEND_INTERVAL / 4 || capacity < self.rate * 0.9 {
             return measured;
         }
-        let probe = (capacity * 1.25 - self.rate).min(gain);
+        let probe = (capacity * 1.15 - self.rate).min(gain);
         probe.max(measured)
     }
 
@@ -191,29 +183,36 @@ impl Meter {
         let Some(sample) = self.filter_rtt(timing.elapsed) else {
             return;
         };
-        let delay = report.delay.min(SAMPLE_PERIOD);
+        let delay = report.delay.min(SEND_INTERVAL);
         self.processing = (self.processing * 3 + delay) / 4;
         let rate = timing.rate;
         let loaded = timing.capacity.unwrap_or(rate) > self.rate / 2.0;
         let idle = drained && !loaded;
-        if idle && sample.saturating_sub(self.baseline) > SAMPLE_PERIOD {
+        if idle && sample.saturating_sub(self.baseline) > SEND_INTERVAL {
             self.baseline = sample;
             self.rtt = sample;
             return;
         }
         self.baseline = Budget::baseline(self.baseline, sample);
+        let clear = sample <= self.baseline + SEND_INTERVAL;
+        let rising = sample > self.rtt + SEND_INTERVAL / 4;
+        let threshold = self.baseline + SEND_INTERVAL / 4;
+        let settled = self.recent.iter().all(|&rtt| rtt <= threshold);
+        let clean = loss == 0.0 && !timing.stretched;
+        self.rtt = if clean && settled && sample < self.rtt {
+            sample
+        } else {
+            (self.rtt * 7 + sample) / 8
+        };
         let queued = self.rtt.saturating_sub(self.baseline);
-        let clear = sample <= self.baseline + SAMPLE_PERIOD;
-        let rising = sample > self.rtt + SAMPLE_PERIOD / 4;
-        self.rtt = (self.rtt * 7 + sample) / 8;
-        if timing.sent < self.probe_after || !loaded {
+        if !loaded || self.probe_after.is_some_and(|until| timing.sent < until) {
             return;
         }
-        if queued > SAMPLE_PERIOD && rising {
+        if queued > SEND_INTERVAL && rising {
             let delivered = timing.capacity.unwrap_or_default().min(self.rate);
             self.rate = (self.rate * 0.85).max(delivered).max(Self::FLOOR);
         } else if clear {
-            let headroom = 1.0 - queued.div_duration_f64(SAMPLE_PERIOD);
+            let headroom = 1.0 - queued.div_duration_f64(SEND_INTERVAL);
             let step = MTU as f64 / self.rtt.max(sample).as_secs_f64();
             let quiet = loss <= 1.0 / 255.0 && !rising && !timing.stretched;
             let growth = if quiet {
@@ -225,6 +224,6 @@ impl Meter {
         } else {
             return;
         }
-        self.probe_after = Instant::now();
+        self.probe_after = Some(Instant::now());
     }
 }

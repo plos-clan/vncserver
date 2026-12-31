@@ -42,7 +42,10 @@ impl Scene {
         let copies = updating && encoder.copy_rect && encoder.independent();
         let search = Duration::from_millis(20);
         let deadline = copies.then(|| Instant::now() + search);
-        let limit = encoder.tile_limit();
+        let rate = plan
+            .path
+            .budget()
+            .map_or_else(|| plan.increment_limit(), |link| link.bytes);
         let active = match capture {
             Update::Incremental { active, .. } => active,
             _ => None,
@@ -69,7 +72,7 @@ impl Scene {
                 source,
                 scan,
                 active,
-                video: video.map(|codec| (codec, limit)),
+                video: video.map(|codec| (codec, rate)),
                 deadline,
             };
             let candidate = copies && rect.area() >= self.delta.bounds.area() / 4;
@@ -85,7 +88,8 @@ impl Scene {
     }
 
     pub(super) fn commit(&mut self, plan: &Plan, encoder: &Encoder) -> Result<()> {
-        let debt = self.draft.commit(&self.pixels, &mut self.delta)?;
+        let debt = self.delta.commit(&self.pixels, self.draft.writes())?;
+        self.draft.clear();
         if debt.is_empty() {
             return Ok(());
         }
@@ -130,13 +134,14 @@ impl Layer<'_> {
         {
             return false;
         }
-        draft.copies.push((source, copy));
+        draft.copies.push(copy);
         let parts = patches.iter().map(|&tile| Part {
             source,
             tile,
             kind: Surface::Text,
         });
-        draft.extend(parts);
+        let base = Part::whole(source, Surface::Text);
+        draft.substitute([base], parts);
         true
     }
 
@@ -169,10 +174,16 @@ impl Layer<'_> {
         };
         let part = Part { source, tile, kind };
         if copied {
-            let copies = changes.copies.drain(..).map(|copy| (source, copy));
-            draft.copies.extend(copies);
-            let patches = changes.patches.iter().map(|&tile| Part { tile, ..part });
-            draft.extend(patches);
+            draft.copies.extend(changes.copies.drain(..));
+            scan.merge(&mut changes.original);
+            let exact = |&tile| Part {
+                source,
+                tile,
+                kind: Surface::Text,
+            };
+            let originals = changes.original.iter().map(exact);
+            let patches = changes.patches.iter().map(exact);
+            draft.substitute(originals, patches);
             return;
         }
         if let (Some((video, early)), Some(protected)) = (self.video, guarded)
@@ -208,12 +219,22 @@ impl Layer<'_> {
         for rect in guarded.chain(edges) {
             patches.add(rect);
         }
-        let overlays = patches.into_iter().map(|tile| Part {
+        let overlays = patches.iter().map(|&tile| Part {
             source,
             tile,
             kind: Surface::Text,
         });
-        draft.extend(overlays);
+        let kind = if patches.is_empty() {
+            Surface::Photo
+        } else {
+            Surface::Gradient
+        };
+        let base = Part {
+            source,
+            tile: zone.rect,
+            kind,
+        };
+        draft.substitute([base], overlays);
     }
 
     fn moving(&self, bounds: Rect, changed: usize, limit: usize) -> bool {

@@ -2,13 +2,14 @@ use bytes::BytesMut;
 use smallvec::SmallVec;
 use std::io::Result;
 
-use super::{Areas, FrameUpdate, Impact, Plan};
+use super::plan::Path;
+use super::{FrameUpdate, Plan};
 use crate::encoding::{Batch, BatchPlan, Encoded, Fidelity, Surface, VideoRegion};
 use crate::encoding::{Effort, History, JpegMode, VideoCost};
-use crate::frame::{FrameSource, Merge, Rect, Snapshot};
-use crate::server::datagram::Path;
+use crate::frame::{FrameSource, Rect, Snapshot};
 use crate::server::delivery::SEND_INTERVAL;
 use crate::server::delta::{CopyRect, Delta};
+use crate::server::update::Write;
 
 #[derive(Clone, Copy)]
 pub(super) struct Part {
@@ -65,7 +66,8 @@ impl Workload {
             return None;
         }
         let area = self.pixels();
-        let room = plan.budget.map_or(cap, |link| link.bytes.min(cap));
+        let budget = plan.path.budget();
+        let room = budget.map_or(cap, |link| link.bytes.min(cap));
         if plan.native {
             let exact = self.photo <= area / 8 || self.photo * 3 <= room;
             return (!exact).then_some(JpegMode::High);
@@ -77,7 +79,7 @@ impl Workload {
         if area * 3 <= room {
             return Some(JpegMode::High);
         }
-        let Some(link) = plan.budget else {
+        let Some(link) = budget else {
             return Some(JpegMode::Compact);
         };
         let rate = link.bytes as f64 / SEND_INTERVAL.as_secs_f64();
@@ -104,22 +106,55 @@ impl Workload {
 
 #[derive(Default)]
 pub(super) struct Draft {
-    pub(super) copies: SmallVec<[(FrameSource, CopyRect); 2]>,
+    pub(super) copies: SmallVec<[CopyRect; 2]>,
+    redraw: Vec<Part>,
     pub(super) videos: SmallVec<[(FrameSource, VideoRegion); 1]>,
-    paints: Vec<(FrameSource, Rect, Fidelity)>,
+    paints: Vec<Write>,
     pub(super) parts: Vec<Part>,
     pub(super) remaining: Workload,
 }
 
 impl Extend<Part> for Draft {
     fn extend<I: IntoIterator<Item = Part>>(&mut self, tiles: I) {
-        self.parts.extend(tiles.into_iter().inspect(|part| {
-            *self.remaining.group(part.kind) += part.tile.area();
-        }));
+        let first = self.parts.len();
+        self.parts.extend(tiles);
+        if !self.redraw.is_empty() {
+            self.redraw.extend_from_slice(&self.parts[first..]);
+        }
     }
 }
 
 impl Draft {
+    pub(super) fn substitute(
+        &mut self,
+        originals: impl IntoIterator<Item = Part>,
+        patches: impl IntoIterator<Item = Part>,
+    ) {
+        if self.redraw.is_empty() {
+            self.redraw.extend_from_slice(&self.parts);
+        }
+        self.redraw.extend(originals);
+        self.parts.extend(patches);
+    }
+
+    pub(super) fn prepare(&mut self) {
+        let mut load = Workload::default();
+        for part in &self.parts {
+            *load.group(part.kind) += part.tile.area();
+        }
+        self.remaining = load;
+        self.parts.reverse();
+    }
+
+    pub(super) fn repaint(&mut self) {
+        std::mem::swap(&mut self.parts, &mut self.redraw);
+        self.redraw.clear();
+        self.copies.clear();
+        self.videos.clear();
+        self.paints.clear();
+        self.prepare();
+    }
+
     pub(super) fn video_cost(&self) -> Option<VideoCost> {
         self.videos
             .iter()
@@ -148,7 +183,8 @@ impl Draft {
             if let Some((_, fidelity)) = written {
                 *self.remaining.group(part.kind) -= tile.area();
                 let target = tile.translated(part.source.rect);
-                self.paints.push((part.source, target, fidelity));
+                self.paints
+                    .push(Write::Paint(part.source, target, fidelity));
                 return Ok(true);
             }
             self.parts.push(Part { tile, ..part });
@@ -156,25 +192,25 @@ impl Draft {
         Ok(false)
     }
 
-    pub(super) fn copy_limit(&self, plan: &Plan, delta: &Delta, refresh: usize) -> usize {
-        let ceiling = plan.limits(refresh).motion;
-        let copies = &self.copies;
-        let load = self.remaining;
-        let pixels = load.pixels();
-        let (bytes, encode) = delta.patches.predict(pixels);
-        let headers = (FrameUpdate::RECTANGLE_HEADER_BYTES + 4) * copies.len();
-        let estimate = bytes + headers;
-        if estimate <= ceiling {
-            return ceiling;
+    pub(super) fn copy_limit(&self, plan: &Plan, delta: &Delta) -> Option<usize> {
+        let limit = plan.increment_limit();
+        let headers = 4 + (FrameUpdate::RECTANGLE_HEADER_BYTES + 4) * self.copies.len();
+        if headers > limit {
+            return None;
         }
-        let saved: usize = copies.iter().map(|(_, c)| c.target.area()).sum();
-        let (full, work) = delta.cost.predict(pixels + saved);
+        let (bytes, encode) = delta.patches.predict(self.remaining.pixels());
+        let patches = self.parts.len() * FrameUpdate::RECTANGLE_HEADER_BYTES;
+        let estimate = headers + bytes + patches;
+        if estimate <= limit {
+            return Some(limit);
+        }
+        if estimate > limit.saturating_mul(2) {
+            return None;
+        }
+        let area = self.redraw.iter().map(|part| part.tile.area()).sum();
+        let (full, work) = delta.cost.predict(area);
         let faster = plan.completion(estimate, encode) < plan.completion(full, work);
-        if faster && estimate <= ceiling.saturating_mul(2) {
-            ceiling
-        } else {
-            0
-        }
+        faster.then_some(limit)
     }
 
     pub(super) fn batch(
@@ -192,115 +228,30 @@ impl Draft {
             History::Ordered
         };
         let area = self.remaining.pixels();
+        let link = plan.path.budget();
         let effort = if plan.native {
             Effort::Fastest
         } else if copied {
-            delta.patches.choose(area, plan.budget, cap)
+            delta.patches.choose(area, link, cap)
         } else {
-            delta.cost.choose(area, plan.budget, cap)
+            delta.cost.choose(area, link, cap)
         };
         BatchPlan {
             history,
-            photo_effort: delta.photos.photo(self.remaining.photo, plan.budget),
+            photo_effort: delta.photos.photo(self.remaining.photo, link),
             effort,
             jpeg,
             limit: cap,
         }
     }
 
-    pub(super) fn flatten(&mut self) {
-        let copied = self
-            .copies
-            .drain(..)
-            .map(|(source, copy)| (source, copy.target));
-        let painted = self
-            .paints
-            .drain(..)
-            .map(|(source, target, _)| (source, target));
-        for (source, target) in copied.chain(painted) {
-            let part = Part {
-                source,
-                tile: target.relative_to(source.rect),
-                kind: Surface::Text,
-            };
-            self.parts.push(part);
-        }
-        for (source, region) in self.videos.drain(..) {
-            let tile = region.rect.relative_to(source.rect);
-            let mut guarded = false;
-            self.parts.retain(|p| {
-                let rect = p.tile.translated(p.source.rect);
-                let inside = region.rect.intersect(rect) == Some(rect);
-                guarded |= inside;
-                !inside
-            });
-            let kind = if guarded {
-                Surface::Gradient
-            } else {
-                Surface::Photo
-            };
-            self.parts.push(Part { source, tile, kind });
-        }
-        self.remaining = Workload::default();
-        for part in &self.parts {
-            *self.remaining.group(part.kind) += part.tile.area();
-        }
-    }
-
-    pub(super) fn describe(&self, impact: &mut Impact) {
-        for (_, copy) in &self.copies {
-            impact.reads.push(copy.source);
-            impact.changed.add(copy.target);
-        }
-        for (_, region) in &self.videos {
-            impact.changed.add(region.rect);
-        }
-        for &(_, target, _) in &self.paints {
-            impact.changed.add(target);
-        }
-    }
-
-    fn full_image(&self, bounds: Rect) -> Option<FrameSource> {
-        let &(source, ..) = self.paints.first()?;
-        if source.rect != bounds || !self.copies.is_empty() || !self.videos.is_empty() {
-            return None;
-        }
-        let mut area = 0;
-        for &(_, rect, quality) in &self.paints {
-            if quality != Fidelity::Exact {
-                return None;
-            }
-            area += rect.area();
-        }
-        (area == bounds.area()).then_some(source)
-    }
-
-    pub(super) fn commit(&mut self, src: &Snapshot, delta: &mut Delta) -> Result<Areas> {
-        if let Some(source) = self.full_image(delta.bounds)
-            && delta.initialize(source.image(src)?)
-        {
-            self.paints.clear();
-            return Ok(Areas::new());
-        }
-        for (_, copy) in self.copies.drain(..) {
-            delta.apply_copy(&copy);
-        }
-        let mut debt = Areas::new();
-        let video = self
+    pub(super) fn writes(&self) -> impl Iterator<Item = Write> + Clone + '_ {
+        let copies = self.copies.iter().copied().map(Write::Copy);
+        let videos = self
             .videos
-            .drain(..)
-            .map(|(source, region)| (source, region.rect, Fidelity::Video));
-        for (source, rect, quality) in video.chain(self.paints.drain(..)) {
-            let image = source.image(src)?;
-            let tile = rect.relative_to(source.rect);
-            delta.remember(rect, image.rows(tile), quality);
-            if quality == Fidelity::Exact {
-                debt.subtract(rect);
-            } else {
-                debt.add(rect);
-            }
-        }
-        Ok(debt)
+            .iter()
+            .map(|&(source, video)| Write::Paint(source, video.rect, Fidelity::Video));
+        copies.chain(videos).chain(self.paints.iter().copied())
     }
 
     pub(super) fn clear(&mut self) {
@@ -308,6 +259,7 @@ impl Draft {
         self.videos.clear();
         self.paints.clear();
         self.parts.clear();
+        self.redraw.clear();
         self.remaining = Workload::default();
     }
 }

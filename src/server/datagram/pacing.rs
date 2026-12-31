@@ -1,18 +1,53 @@
 use std::time::{Duration, Instant};
 
-use super::Path;
-use super::shards::Protection;
+use super::shards::{Layout, Protection};
 use crate::encoding::{FrameKind, VideoCost};
-use crate::server::delivery::{Budget, SEND_INTERVAL};
-use crate::server::update::{Impact, Prediction, Publication};
+use crate::server::delivery::{Budget, Estimate, Flow, SEND_INTERVAL, TRANSFER_WINDOW};
+use crate::server::update::{Impact, Publication};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::server) enum Traffic {
+pub(in crate::server) enum Traffic<V = VideoCost> {
     Interactive,
-    Video(VideoCost),
+    Video(V),
     Repair,
     Bulk,
-    Keyframe,
+}
+
+pub(in crate::server) enum Channel<T> {
+    Ordered(Flow),
+    Media(T),
+}
+
+pub(in crate::server) struct Shipment<'a> {
+    pub(super) plan: &'a Plan,
+    pub(super) layout: Layout,
+    pub(super) timing: Timing,
+}
+
+impl Shipment<'_> {
+    fn prefer_ordered(&self, tcp: &Alternative, bytes: usize, now: Instant) -> bool {
+        let plan = self.plan;
+        if bytes > plan.page_bytes {
+            let paged = plan.completion(bytes, Duration::ZERO);
+            if paged > TRANSFER_WINDOW {
+                return true;
+            }
+        }
+        let Some(cost) = &tcp.startup else {
+            return false;
+        };
+        if bytes <= plan.budget.capacity {
+            return false;
+        }
+        let elapsed = now.saturating_duration_since(self.timing.captured);
+        let media = plan.link.arrival(self.timing.span, elapsed) - elapsed;
+        cost.completion(bytes, Duration::ZERO) + SEND_INTERVAL / 4 < media
+    }
+}
+
+pub(in crate::server) struct Alternative {
+    pub(in crate::server) limit: usize,
+    pub(super) startup: Option<Estimate>,
 }
 
 pub(super) struct Timing {
@@ -21,43 +56,66 @@ pub(super) struct Timing {
     pub(super) expires: Instant,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct LinkClock {
+pub(super) struct Link {
     pub(super) captured: Instant,
     pub(super) rate: f64,
-    pub(super) window: Duration,
+    pub(super) rtt: Duration,
     pub(super) burst_rate: f64,
     pub(super) recovery: Duration,
     pub(super) processing: Duration,
+    pub(super) queued: Duration,
+    pub(super) protection: Protection,
 }
 
-impl LinkClock {
-    pub(super) fn transfer(self, bytes: usize, traffic: Traffic) -> (Duration, Duration) {
-        let capacity = self.rate * self.window.as_secs_f64();
-        let burst = match traffic {
+impl Link {
+    fn window(&self) -> Duration {
+        self.rtt.clamp(SEND_INTERVAL, SEND_INTERVAL * 3)
+    }
+
+    pub(super) fn eta(
+        &self,
+        payload: Traffic<FrameKind>,
+        bytes: usize,
+        work: Duration,
+    ) -> Duration {
+        use Traffic::*;
+        let protected = matches!(payload, Video(FrameKind::Intra) | Bulk | Repair);
+        let layout = self.protection.layout(bytes, protected);
+        let (span, _) = self.transfer(layout.wire_bytes, payload);
+        self.arrival(span, work)
+    }
+
+    fn arrival(&self, transfer: Duration, preparation: Duration) -> Duration {
+        preparation.max(self.queued) + transfer + self.rtt / 2
+    }
+
+    fn transfer(&self, wire: usize, kind: Traffic<FrameKind>) -> (Duration, Duration) {
+        let bytes = wire as f64;
+        let window = self.window();
+        let burst = match kind {
             Traffic::Interactive => false,
-            Traffic::Keyframe => true,
-            _ => bytes as f64 > capacity,
+            Traffic::Video(FrameKind::Intra) => true,
+            _ => bytes > self.rate * window.as_secs_f64(),
         };
         let (rate, allowance) = if burst {
             (self.burst_rate, self.burst_window())
         } else {
-            (self.rate, self.window)
+            (self.rate, window)
         };
-        (Duration::from_secs_f64(bytes as f64 / rate), allowance)
+        (Duration::from_secs_f64(bytes / rate), allowance)
     }
 
-    fn burst_window(self) -> Duration {
-        let transfer = self.recovery.max(Duration::from_millis(400));
-        transfer + self.window * 2 + self.recovery
+    fn burst_window(&self) -> Duration {
+        let transfer = self.recovery.max(TRANSFER_WINDOW);
+        transfer + self.window() * 2 + self.recovery
     }
 
-    pub(super) fn plan(self, due: Instant, fec: Protection, ordered: bool) -> Plan {
-        let queued = due.saturating_duration_since(self.captured);
-        let horizon = self.window.saturating_sub(queued).max(SEND_INTERVAL);
-        let burst = self.burst_window().saturating_sub(queued);
-        let available = self.burst_rate * burst.as_secs_f64();
-        let key_bytes = fec.payload(available as usize, true);
+    pub(super) fn plan(self, ordered: Option<Alternative>, outstanding: usize) -> Plan {
+        let fec = self.protection;
+        let horizon = self.window().saturating_sub(self.queued).max(SEND_INTERVAL);
+        let burst = self.burst_rate * self.burst_window().as_secs_f64();
+        let available = (burst as usize).saturating_sub(outstanding);
+        let key_bytes = fec.payload(available, true);
         let wire = Budget::from_rate(self.rate, horizon);
         let page_bytes = fec.payload(wire.burst(), true).min(key_bytes);
         let budget = Budget {
@@ -69,94 +127,109 @@ impl LinkClock {
             ordered,
             key_bytes,
             page_bytes,
-            clock: self,
-            queued,
-            protection: fec,
+            link: self,
         }
     }
 }
 
-#[derive(Clone, Copy)]
 pub(in crate::server) struct Plan {
     pub(in crate::server) budget: Budget,
     pub(in crate::server) key_bytes: usize,
     pub(in crate::server) page_bytes: usize,
-    pub(in crate::server) ordered: bool,
-    clock: LinkClock,
-    queued: Duration,
-    pub(super) protection: Protection,
+    pub(in crate::server) ordered: Option<Alternative>,
+    pub(super) link: Link,
 }
 
 impl Plan {
-    pub(in crate::server) fn completion(self, bytes: usize, work: Duration) -> Duration {
+    pub(in crate::server) fn completion(&self, bytes: usize, work: Duration) -> Duration {
         if bytes == 0 {
-            return work.max(self.queued);
+            return work.max(self.link.queued);
         }
         let count = bytes.div_ceil(self.page_bytes.max(1));
         let chunk = bytes.div_ceil(count).max(1);
-        let wire = self.protection.layout(chunk, true).wire_bytes;
-        let (span, _) = self.clock.transfer(wire, Traffic::Bulk);
-        let delivery = span + self.clock.processing;
-        work.max(self.queued) + delivery.saturating_mul(count as u32)
+        let layout = self.link.protection.layout(chunk, true);
+        let (span, _) = self.link.transfer(layout.wire_bytes, Traffic::Bulk);
+        let delivery = span + self.link.processing;
+        work.max(self.link.queued) + delivery.saturating_mul(count as u32)
     }
 
-    fn fits(self, bytes: usize, ready: Instant, impact: &Impact) -> bool {
+    fn slot(&self, bytes: usize, at: Instant, frame: &Impact) -> Option<Shipment<'_>> {
         if bytes > self.key_bytes {
-            return false;
+            return None;
         }
-        let layout = self.protection.layout(bytes, impact.protected());
-        let timing = self.timing(layout.wire_bytes, impact);
-        let start = ready.max(timing.captured + self.queued);
-        let arrival = start + timing.span + self.clock.window / 2;
-        arrival < timing.expires
+        let layout = self.link.protection.layout(bytes, frame.protected());
+        let timing = self.timing(&layout, frame);
+        let start = at.max(timing.captured + self.link.queued);
+        let delay = timing.span + self.link.window() / 2;
+        if start + delay >= timing.expires {
+            return None;
+        }
+        Some(Shipment {
+            plan: self,
+            layout,
+            timing,
+        })
     }
 
-    pub(in crate::server) fn admits(self, cost: VideoCost, headers: usize) -> bool {
-        if self.ordered {
+    pub(in crate::server) fn admits(&self, cost: VideoCost, headers: usize) -> bool {
+        let bytes = cost.bytes.saturating_add(headers);
+        if self.ordered.as_ref().is_some_and(|tcp| bytes <= tcp.limit) {
             return true;
         }
-        let prediction = match cost.kind {
-            FrameKind::Recovery => return false,
-            FrameKind::Intra => Prediction::Intra,
-            FrameKind::Predicted => Prediction::Inter,
-        };
+        if cost.kind == FrameKind::Recovery {
+            return false;
+        }
         let impact = Impact {
-            video: Some(prediction),
+            publication: Publication::Video(cost.kind),
             ..Impact::default()
         };
         let ready = Instant::now() + cost.work;
-        self.fits(cost.bytes + headers, ready, &impact)
+        self.slot(bytes, ready, &impact).is_some()
     }
 
-    pub(in crate::server) fn route(self, bytes: usize, frame: &Impact) -> Option<Path> {
-        if self.fits(bytes, Instant::now(), frame) {
-            return Some(Path::Media(self));
+    pub(in crate::server) fn route(
+        &self,
+        bytes: usize,
+        frame: &Impact,
+        flow: Flow,
+    ) -> Option<Channel<Shipment<'_>>> {
+        let tcp = self.ordered.as_ref().filter(|path| bytes <= path.limit);
+        let update = frame.publication;
+        if matches!(update, Publication::Video(FrameKind::Recovery)) {
+            return tcp.map(|_| Channel::Ordered(flow));
         }
-        if self.ordered && frame.video.is_some() {
-            return Some(Path::Ordered);
-        }
-        None
-    }
-
-    pub(super) fn timing(self, wire: usize, impact: &Impact) -> Timing {
-        let clock = self.clock;
-        let paged = matches!(impact.publication, Publication::Page { .. });
-        let traffic = if impact.video == Some(Prediction::Intra) {
-            Traffic::Keyframe
-        } else if paged || impact.video.is_some() || wire > self.page_bytes {
-            Traffic::Bulk
-        } else {
-            Traffic::Interactive
+        let now = Instant::now();
+        let Some(shipment) = self.slot(bytes, now, frame) else {
+            let video = matches!(update, Publication::Video(_));
+            let fallback = tcp.is_some() && (video || frame.replayable());
+            return fallback.then_some(Channel::Ordered(flow));
         };
-        let (span, allowance) = clock.transfer(wire, traffic);
-        let mut recovery = clock.recovery;
+        if let Some(path) = tcp
+            && frame.replayable()
+            && shipment.prefer_ordered(path, bytes, now)
+        {
+            return Some(Channel::Ordered(flow));
+        }
+        Some(Channel::Media(shipment))
+    }
+
+    pub(super) fn timing(&self, layout: &Layout, impact: &Impact) -> Timing {
+        let link = &self.link;
+        let payload = match impact.publication {
+            Publication::Video(kind) => Traffic::Video(kind),
+            Publication::Page { .. } => Traffic::Bulk,
+            _ if layout.wire_bytes > self.page_bytes => Traffic::Bulk,
+            _ => Traffic::Interactive,
+        };
+        let (span, allowance) = link.transfer(layout.wire_bytes, payload);
+        let mut recovery = link.recovery;
         if impact.dependent() {
-            recovery += clock.window;
+            recovery += link.window();
         }
-        if impact.replayable() && span < clock.window {
-            recovery += clock.recovery.saturating_sub(span);
+        if impact.replayable() && span < link.window() {
+            recovery += link.recovery.saturating_sub(span);
         }
-        let captured = clock.captured;
+        let captured = link.captured;
         let expires = captured + allowance + recovery;
         Timing {
             captured,

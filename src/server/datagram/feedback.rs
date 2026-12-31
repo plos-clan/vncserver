@@ -18,6 +18,7 @@ pub(super) enum Recovery<'a> {
         sequence: u64,
         spacing: Duration,
     },
+    Decoding(u64),
     Reset(u64),
     Missing {
         sequence: u64,
@@ -51,10 +52,15 @@ impl<'a> Report<'a> {
             return None;
         }
         let recovery = match details.get_u64() {
-            0 if details.len() == 12 => Recovery::Receiving {
-                sequence: details.get_u64(),
-                spacing: Duration::from_nanos(details.get_u32().into()),
-            },
+            0 if details.len() == 12 => {
+                let sequence = details.get_u64();
+                let spacing = Duration::from_nanos(details.get_u32().into());
+                if spacing.is_zero() {
+                    Recovery::Decoding(sequence)
+                } else {
+                    Recovery::Receiving { sequence, spacing }
+                }
+            }
             0 if details.is_empty() => Recovery::Complete,
             0 => return None,
             u64::MAX => Recovery::Reset(u64::from_be_bytes(details.try_into().ok()?)),

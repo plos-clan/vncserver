@@ -139,7 +139,7 @@ impl DamageMap {
         self.cells.clear();
         self.cells.resize(pitch * rows, Cell::default());
         let stride = usize::from(scan.delta.bounds.width);
-        let start = usize::from(area.y) * stride + usize::from(area.x);
+        let start = area.offset(stride);
         let previous = scan.previous[start..].chunks(stride);
         let local = Rect::new(0, 0, area.width, area.height);
         let lines = scan.image.rows(local).zip(previous);
@@ -316,7 +316,7 @@ impl DamageMap {
         self.columns.clear();
         self.columns.resize(w, 0);
         self.rows.clear();
-        let offset = usize::from(area.y) * self.pitch + usize::from(area.x);
+        let offset = area.offset(self.pitch);
         let lines = self.cells[offset..].chunks(self.pitch).take(h);
         let mut count = 0;
         let mut missing = 0;
@@ -332,30 +332,17 @@ impl DamageMap {
         }
         let x = Axis::project(area.x, &self.columns)?;
         let y = Axis::project(area.y, &self.rows)?;
-        if let Some((left, right)) = x.gap {
-            let tail = Rect {
-                x: area.x + right,
-                width: area.width - right,
-                ..area
-            };
-            self.stack.push(tail);
-            self.stack.push(Rect {
-                width: left,
-                ..area
-            });
-            return None;
-        }
-        if let Some((top, bottom)) = y.gap {
-            let tail = Rect {
-                y: area.y + bottom,
-                height: area.height - bottom,
-                ..area
-            };
-            self.stack.push(tail);
-            self.stack.push(Rect {
-                height: top,
-                ..area
-            });
+        let gap = match (x.gap, y.gap) {
+            (Some((left, right)), _) => {
+                Some(Rect::new(area.x + left, area.y, right - left, area.height))
+            }
+            (_, Some((top, bottom))) => {
+                Some(Rect::new(area.x, area.y + top, area.width, bottom - top))
+            }
+            _ => None,
+        };
+        if let Some(gap) = gap {
+            self.stack.extend(area.without(gap).rev());
             return None;
         }
         let rect = Rect::new(x.start, y.start, x.length, y.length);

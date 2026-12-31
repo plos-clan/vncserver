@@ -39,7 +39,7 @@ impl<'a> Image<'a> {
         if rect.area() == 0 || rect.right() > u32::from(stride) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let start = usize::from(rect.y) * pitch + usize::from(rect.x);
+        let start = rect.offset(pitch);
         let end = (rect.bottom() as usize - 1) * pitch + rect.right() as usize;
         let pixels = data.get(start..end).ok_or(io::ErrorKind::InvalidInput)?;
         Ok(Self {
@@ -52,7 +52,7 @@ impl<'a> Image<'a> {
 
     pub(crate) fn rows(self, rect: Rect) -> impl Iterator<Item = &'a [Rgba]> {
         let stride = self.pitch;
-        let start = usize::from(rect.y) * stride + usize::from(rect.x);
+        let start = rect.offset(stride);
         let width = usize::from(rect.width);
         self.pixels[start..]
             .chunks(stride)
@@ -81,7 +81,7 @@ impl<'a> ImageRegion<'a> {
     ) -> impl ExactSizeIterator<Item = &'a [Rgba; N]> {
         const { assert!(N > 0) };
         let Self { image, rect } = self;
-        let origin = usize::from(rect.y) * image.pitch + usize::from(rect.x);
+        let origin = rect.offset(image.pitch);
         let columns = usize::from(rect.width).saturating_sub(N - 1);
         let windows = columns * usize::from(rect.height);
         let step = windows.div_ceil(count) | 1;
@@ -108,7 +108,7 @@ impl<'a> ImageRegion<'a> {
         if usize::from(rect.width) != image.pitch && rect.height != 1 {
             return None;
         }
-        let start = usize::from(rect.y) * image.pitch + usize::from(rect.x);
+        let start = rect.offset(image.pitch);
         Some(&image.pixels[start..start + rect.area()])
     }
 

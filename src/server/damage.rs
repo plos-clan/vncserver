@@ -9,7 +9,18 @@ use crate::server::update::{PageScope, Update};
 pub(super) enum Interaction {
     Key,
     Pointer([u16; 2]),
-    Scroll,
+}
+
+impl Interaction {
+    fn candidate(self, changes: &[Rect]) -> Option<Island> {
+        let rect = match (self, changes) {
+            (Self::Pointer([x, y]), areas) => areas.iter().find(|r| r.contains(x, y))?,
+            (Self::Key, [only]) => only,
+            _ => return None,
+        };
+        let island = Island(*rect);
+        island.fits(changes).then_some(island)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -25,13 +36,15 @@ pub(super) struct FrameChanges<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Island {
-    rect: Rect,
-}
+struct Island(Rect);
 
 impl Island {
+    fn fits(self, regions: &[Rect]) -> bool {
+        regions.iter().all(|&r| r == self.0 || self.allows(r))
+    }
+
     fn allows(self, other: Rect) -> bool {
-        let rect = self.rect;
+        let rect = self.0;
         let span = rect.union(other);
         let width = u32::from(rect.width) + u32::from(other.width);
         let height = u32::from(rect.height) + u32::from(other.height);
@@ -42,39 +55,9 @@ impl Island {
 }
 
 struct Feedback {
-    focus: Option<[u16; 2]>,
+    focus: Interaction,
     until: Instant,
     candidate: Option<Island>,
-}
-
-impl Feedback {
-    fn observe(&mut self, frame: FrameChanges<'_>) -> bool {
-        if let Some(active) = self.candidate
-            && frame.changes.iter().all(|&region| active.allows(region))
-        {
-            return false;
-        }
-        self.candidate = None;
-        let rect = match self.focus {
-            Some([x, y]) => frame.changes.iter().find(|r| r.contains(x, y)).copied(),
-            None => frame
-                .changes
-                .first()
-                .copied()
-                .filter(|_| frame.changes.len() == 1),
-        };
-        let Some(rect) = rect else { return false };
-        let candidate = Island { rect };
-        if frame
-            .changes
-            .iter()
-            .any(|&r| r != rect && !candidate.allows(r))
-        {
-            return false;
-        }
-        self.candidate = Some(candidate);
-        true
-    }
 }
 
 #[derive(Default)]
@@ -87,18 +70,53 @@ struct DamageRegions {
 }
 
 impl DamageRegions {
-    fn drain(&mut self, request: Rect, mut take: impl FnMut(Rect)) {
+    fn observe(&mut self, frame: FrameChanges<'_>) -> bool {
+        self.published = Some(frame.activity);
+        self.regions.record_damage(frame.changes);
+        let Some(hint) = &mut self.feedback else {
+            return false;
+        };
+        if let Some(active) = hint.candidate
+            && frame.changes.iter().all(|&r| active.allows(r))
+        {
+            return false;
+        }
+        if frame.activity.at > hint.until {
+            self.feedback = None;
+            return false;
+        }
+        hint.candidate = hint.focus.candidate(frame.changes);
+        hint.candidate.is_some()
+    }
+
+    fn intersects(&self, region: Rect) -> bool {
+        self.regions
+            .iter()
+            .any(|rect| rect.intersect(region).is_some())
+    }
+
+    fn drain(&mut self, request: Rect, output: &mut Vec<Rect>) -> Option<Rect> {
+        if let Some(feedback) = &mut self.feedback {
+            feedback.candidate = None;
+        }
+        output.clear();
         self.spare.clear();
         for region in self.regions.drain(..) {
             if let Some(overlap) = region.intersect(request) {
-                take(overlap);
+                output.push(overlap);
                 self.spare.extend(region.without(overlap));
             } else {
                 self.spare.push(region);
             }
         }
         std::mem::swap(&mut self.regions, &mut self.spare);
+        self.published.take()?.previous
     }
+}
+
+pub(super) struct Damage {
+    pub(super) region: Option<Rect>,
+    pub(super) priority: bool,
 }
 
 #[derive(Default)]
@@ -110,11 +128,6 @@ pub(super) struct DamageQueue {
 
 impl DamageQueue {
     pub(super) fn interact(&self, focus: Interaction, horizon: Duration) {
-        let focus = match focus {
-            Interaction::Scroll => return,
-            Interaction::Pointer(point) => Some(point),
-            Interaction::Key => None,
-        };
         let now = Instant::now();
         let until = now + horizon;
         let mut pending = self.pending.lock().unwrap();
@@ -141,8 +154,7 @@ impl DamageQueue {
     }
 
     pub(super) fn cancel_feedback(&self) {
-        let mut pending = self.pending.lock().unwrap();
-        pending.feedback = None;
+        self.pending.lock().unwrap().feedback = None;
     }
 
     pub(super) fn take_feedback(
@@ -166,9 +178,8 @@ impl DamageQueue {
                 return Some(span);
             }
         }
-        let feedback = pending.feedback.as_ref()?;
-        let candidate = feedback.candidate?;
-        let rect = candidate.rect;
+        let candidate = pending.feedback.as_ref()?.candidate?;
+        let rect = candidate.0;
         if rect.area() > limit {
             return None;
         }
@@ -178,8 +189,7 @@ impl DamageQueue {
         {
             return None;
         }
-        let mut others = pending.regions.iter().copied().filter(|&r| r != rect);
-        if others.any(|r| !candidate.allows(r)) {
+        if !candidate.fits(&pending.regions) {
             return None;
         }
         if rect == viewport || rect.intersect(viewport) != Some(rect) {
@@ -192,32 +202,14 @@ impl DamageQueue {
     }
 
     pub(super) fn publish(&self, frame: FrameChanges<'_>) {
-        let now = frame.activity.at;
-        let mut pending = self.pending.lock().unwrap();
-        pending.published = Some(frame.activity);
-        let mut wake = false;
-        if let Some(mut feedback) = pending.feedback.take() {
-            if now <= feedback.until {
-                wake = feedback.observe(frame);
-                pending.feedback = Some(feedback);
-            } else if let Some(active) = feedback.candidate
-                && frame.changes.iter().all(|&rect| active.allows(rect))
-            {
-                pending.feedback = Some(feedback);
-            }
-        }
-        pending.regions.record_damage(frame.changes);
-        drop(pending);
-        if wake {
+        if self.pending.lock().unwrap().observe(frame) {
             self.wake.notify_one();
         }
         self.notify.notify_one();
     }
 
     pub(super) fn restore(&self, regions: &[Rect]) {
-        let mut pending = self.pending.lock().unwrap();
-        pending.regions.record_damage(regions);
-        drop(pending);
+        self.pending.lock().unwrap().regions.record_damage(regions);
         self.notify.notify_one();
     }
 
@@ -235,40 +227,41 @@ impl DamageQueue {
         if at <= since {
             return None;
         }
-        let overlaps = pending
-            .regions
-            .iter()
-            .any(|r| r.intersect(region).is_some());
-        overlaps.then_some(at)
+        pending.intersects(region).then_some(at)
     }
 
-    pub(super) fn pending(&self, viewport: Rect) -> Option<Rect> {
+    pub(super) fn pending(&self, viewport: Rect) -> bool {
+        self.pending.lock().unwrap().intersects(viewport)
+    }
+
+    pub(super) fn inspect(&self, viewport: Rect, page: Option<Update>) -> Damage {
         let pending = self.pending.lock().unwrap();
-        pending
+        let region = pending
             .regions
             .iter()
             .filter_map(|r| r.intersect(viewport))
-            .reduce(Rect::union)
+            .reduce(Rect::union);
+        let priority = match page {
+            Some(Update::Refresh) => false,
+            Some(Update::Repair) if pending.published.is_some() => true,
+            _ => pending
+                .feedback
+                .as_ref()
+                .is_some_and(|f| f.candidate.is_some()),
+        };
+        Damage { region, priority }
     }
 
     pub(super) fn drain(&self, viewport: Rect, regions: &mut Vec<Rect>) -> Option<Rect> {
-        let mut pending = self.pending.lock().unwrap();
-        if let Some(feedback) = &mut pending.feedback {
-            feedback.candidate = None;
-        }
-        regions.clear();
-        let publication = pending.published.take();
-        pending.drain(viewport, |rect| regions.push(rect));
-        drop(pending);
+        let active = self.pending.lock().unwrap().drain(viewport, regions);
         if regions.len() > 1 {
             let bounds = regions.iter().copied().reduce(Rect::union).unwrap();
-            let active = publication.and_then(|frame| frame.previous);
             if Self::coherent(regions, bounds, active) {
                 regions.clear();
                 regions.push(bounds);
             }
         }
-        publication.and_then(|activity| activity.previous)
+        active
     }
 
     fn coherent(regions: &[Rect], bounds: Rect, active: Option<Rect>) -> bool {

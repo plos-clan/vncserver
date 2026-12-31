@@ -1,14 +1,12 @@
 use bytes::Bytes;
-use std::collections::HashMap;
 use std::io::{self, Write};
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::task::JoinSet;
 
-use super::audit::{Audit, AuditOutput};
+use super::audit::AuditOutput;
 use super::auth::VncAuth;
 use super::client::Client;
 use super::datagram::Hub;
@@ -49,8 +47,7 @@ pub(super) struct Shared {
     pub(super) surface: SharedSurface,
     pub(super) name: String,
     pub(super) auth: Option<VncAuth>,
-    pub(super) clients: Mutex<HashMap<usize, oneshot::Sender<()>>>,
-    next_id: AtomicUsize,
+    pub(super) next_id: AtomicUsize,
     pub(super) workers: Arc<Semaphore>,
     pub(super) events: mpsc::UnboundedSender<ServerEvent>,
     pub(super) clipboard: broadcast::Sender<Bytes>,
@@ -79,7 +76,6 @@ impl VncServer {
             surface: desktop.surface.clone(),
             name,
             auth: password.as_deref().map(VncAuth::new),
-            clients: Mutex::new(HashMap::new()),
             next_id: AtomicUsize::new(1),
             workers: Arc::new(Semaphore::new(*super::render::WORKERS)),
             events,
@@ -92,25 +88,6 @@ impl VncServer {
         (server, desktop)
     }
 
-    pub fn client_ids(&self) -> Vec<usize> {
-        self.shared
-            .clients
-            .lock()
-            .expect("clients")
-            .keys()
-            .copied()
-            .collect()
-    }
-
-    pub fn disconnect_client(&self, id: usize) -> bool {
-        let close = self.shared.clients.lock().expect("clients").remove(&id);
-        close.is_some_and(|signal| signal.send(()).is_ok())
-    }
-
-    pub fn disconnect_all_clients(&self) {
-        self.shared.clients.lock().expect("clients").clear();
-    }
-
     pub async fn run(&self, listener: TcpListener) -> io::Result<()> {
         let mut tasks = JoinSet::new();
         let hub = Hub::bind(listener.local_addr()?).await.ok();
@@ -120,38 +97,17 @@ impl VncServer {
         let closed = self.shared.events.closed();
         tokio::pin!(closed);
         loop {
-            tokio::select! {
+            let connection = tokio::select! {
                 () = &mut closed => return Ok(()),
-                new = listener.accept() => self.spawn(new?, hub.clone(), &mut tasks),
-                Some(done) = tasks.join_next() => done.map_err(io::Error::other)?,
-            }
+                new = listener.accept() => new?,
+                Some(done) = tasks.join_next() => {
+                    done.map_err(io::Error::other)?;
+                    continue;
+                }
+            };
+            let shared = self.shared.clone();
+            let audit = self.audit.clone();
+            tasks.spawn(Client::accept(shared, hub.clone(), audit, connection));
         }
-    }
-
-    fn spawn(
-        &self,
-        (stream, peer): (TcpStream, SocketAddr),
-        hub: Option<Arc<Hub>>,
-        tasks: &mut JoinSet<()>,
-    ) {
-        let id = self
-            .shared
-            .next_id
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("client ID exhausted");
-        let audit = Audit::new(
-            self.audit.clone(),
-            id,
-            peer,
-            stream.local_addr().ok(),
-            self.shared.auth.is_some(),
-        );
-        let (client, closed) = Client::register(self.shared.clone(), id, hub, audit);
-        tasks.spawn(async move {
-            tokio::select! {
-                () = client.run(stream) => {}
-                _ = closed => {}
-            }
-        });
     }
 }

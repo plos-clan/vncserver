@@ -1,13 +1,15 @@
 use bytes::{Buf, BufMut, BytesMut};
 use snow::HandshakeState;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::ReadHalf;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
-use super::audit::Audit;
+use super::audit::{Audit, AuditOutput, Timeline};
 use super::damage::Interaction;
 use super::datagram::{BODY, Command, Hub, Packet};
 use super::delivery::{Delivery, Transport};
@@ -24,29 +26,31 @@ pub(super) struct Client {
     id: usize,
     audit: Audit,
     hub: Option<Arc<Hub>>,
-    connected: bool,
 }
 
 impl Client {
-    pub(super) fn register(
+    pub(super) fn accept(
         shared: Arc<Shared>,
-        id: usize,
         hub: Option<Arc<Hub>>,
-        audit: Audit,
-    ) -> (Self, oneshot::Receiver<()>) {
-        let (close, closed) = oneshot::channel();
-        shared.clients.lock().expect("clients").insert(id, close);
+        output: AuditOutput,
+        (stream, peer): (TcpStream, SocketAddr),
+    ) -> impl Future<Output = ()> {
+        let id = shared
+            .next_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("client ID exhausted");
+        let local = stream.local_addr().ok();
+        let audit = Audit::new(output, id, peer, local, shared.auth.is_some());
         let client = Self {
             shared,
             id,
             hub,
             audit,
-            connected: false,
         };
-        (client, closed)
+        client.run(stream)
     }
 
-    pub(super) async fn run(mut self, mut stream: TcpStream) {
+    async fn run(mut self, mut stream: TcpStream) {
         let mut buffer = BytesMut::new();
         let init = self.handshake(&mut stream, &mut buffer).await;
         let (scheduler, renderer) = match init {
@@ -58,8 +62,10 @@ impl Client {
         };
         let (reader, writer) = stream.split();
         let clipboard = self.shared.clipboard.subscribe();
-        let (updates, replies) = UpdateSender::new(writer, scheduler.clone(), clipboard);
-        let mut input = Input {
+        let mut timeline = Timeline::new(&self.audit);
+        let sender = UpdateSender::new(writer, &scheduler, clipboard, &mut timeline);
+        let (updates, replies) = sender;
+        let input = Input {
             reader,
             client: &self,
             control: &scheduler,
@@ -67,13 +73,20 @@ impl Client {
             route: Route::Waiting,
             reliable: Cursor::default(),
             applied: Cursor::default(),
+            motion_serial: 0,
             pointer: None,
             buffer,
         };
+        let event = ServerEvent::ClientConnected { client_id: self.id };
+        let _ = self.shared.events.send(event);
         let result = tokio::select! {
             result = input.run() => result,
             result = updates.run(renderer) => result,
+            stopped = scheduler.pace() => stopped,
         };
+        if result.is_err() {
+            timeline.report();
+        }
         self.audit.close(result.as_ref().err(), "finished");
     }
 
@@ -106,7 +119,7 @@ impl Client {
         let segment = (socket.tcp_mss()? as usize).max(1);
         let delivery = Delivery::new(segment);
         let scheduler = Scheduler::new(subscription, desktop.workers.clone(), delivery);
-        self.connected(shared, bounds);
+        self.audit.connected(shared, bounds);
         Ok((scheduler, Renderer::new(bounds)))
     }
 
@@ -177,33 +190,11 @@ impl Client {
             "authentication failed",
         ))
     }
-
-    fn connected(&mut self, shared: u8, bounds: Rect) {
-        self.audit.connected(shared, bounds);
-        self.connected = true;
-        let event = ServerEvent::ClientConnected { client_id: self.id };
-        let _ = self.shared.events.send(event);
-    }
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.shared
-            .clients
-            .lock()
-            .expect("clients")
-            .remove(&self.id);
-        if self.connected {
-            let event = ServerEvent::ClientDisconnected { client_id: self.id };
-            let _ = self.shared.events.send(event);
-        }
-    }
 }
 
 #[derive(Default)]
 struct Cursor {
     edge: u64,
-    motion: u64,
     buttons: u8,
 }
 
@@ -222,11 +213,6 @@ impl Route {
     }
 }
 
-enum Incoming {
-    Reliable(Option<ClientMessage>),
-    Datagram(Packet),
-}
-
 struct Input<'a> {
     reader: ReadHalf<'a>,
     client: &'a Client,
@@ -235,23 +221,34 @@ struct Input<'a> {
     route: Route,
     reliable: Cursor,
     applied: Cursor,
+    motion_serial: u64,
     pointer: Option<[u16; 2]>,
     buffer: BytesMut,
 }
 
+impl Drop for Input<'_> {
+    fn drop(&mut self) {
+        let client_id = self.client.id;
+        let event = ServerEvent::ClientDisconnected { client_id };
+        let _ = self.client.shared.events.send(event);
+    }
+}
+
 impl Input<'_> {
-    async fn run(&mut self) -> io::Result<()> {
+    async fn run(mut self) -> io::Result<()> {
         loop {
             let read = ClientMessage::read(&mut self.reader, &mut self.buffer);
-            let event = tokio::select! {
-                message = read => Incoming::Reliable(message?),
-                Some(packet) = self.route.receive() => Incoming::Datagram(packet),
+            let message = tokio::select! {
+                message = read => message?,
+                Some(packet) = self.route.receive() => {
+                    self.datagram(packet);
+                    continue;
+                }
             };
-            match event {
-                Incoming::Reliable(Some(message)) => self.dispatch(message).await?,
-                Incoming::Reliable(None) => return Ok(()),
-                Incoming::Datagram(packet) => self.datagram(packet),
-            }
+            let Some(message) = message else {
+                return Ok(());
+            };
+            self.dispatch(message).await?;
         }
     }
 
@@ -346,7 +343,7 @@ impl Input<'_> {
             self.history(history);
         }
         let mut media = self.control.media.lock().unwrap();
-        media.confirm(self.applied.edge, self.applied.motion);
+        media.confirm(self.applied.edge, self.motion_serial);
     }
 
     fn sample(&mut self, buttons: u8, point: [u16; 2]) {
@@ -355,7 +352,7 @@ impl Input<'_> {
             self.reliable.buttons = buttons;
             return self.buttons(self.reliable.edge, buttons, point);
         }
-        if self.reliable.edge == self.applied.edge && self.applied.motion == 0 {
+        if self.reliable.edge == self.applied.edge && self.motion_serial == 0 {
             self.pointer(point, buttons);
         }
     }
@@ -371,14 +368,13 @@ impl Input<'_> {
         let Some(start) = end.checked_sub(count) else {
             return;
         };
-        if start > self.applied.edge {
+        if !(start..=end).contains(&self.applied.edge) {
             return;
         }
-        for (offset, event) in bytes.as_chunks::<8>().0.iter().enumerate() {
+        let skip = self.applied.edge - start;
+        let events = bytes.as_chunks::<8>().0;
+        for (offset, event) in events.iter().enumerate().skip(skip as usize) {
             let id = start + offset as u64 + 1;
-            if id <= self.applied.edge {
-                continue;
-            }
             let mut payload = &event[2..];
             match event[0] {
                 4 => self.key(id, event[1] != 0, (&event[4..]).get_u32()),
@@ -412,10 +408,10 @@ impl Input<'_> {
     }
 
     fn motion(&mut self, edge: u64, id: u64, point: [u16; 2]) {
-        if self.applied.edge != edge || self.applied.motion >= id {
+        if self.applied.edge != edge || self.motion_serial >= id {
             return;
         }
-        self.applied.motion = id;
+        self.motion_serial = id;
         self.pointer(point, self.applied.buttons);
     }
 
@@ -425,9 +421,7 @@ impl Input<'_> {
             return;
         }
         let held = previous | buttons;
-        if held & PointerEvent::WHEEL != 0 {
-            self.control.interact(Interaction::Scroll);
-        } else if held != 0 {
+        if held != 0 && held & PointerEvent::WHEEL == 0 {
             self.control.interact(Interaction::Pointer(point));
         }
         self.pointer = Some(point);
